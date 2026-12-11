@@ -2,7 +2,6 @@
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using System;
-using System.Collections.Concurrent;
 
 #if !FAKE_XRM_EASY && !FAKE_XRM_EASY_2013 && !FAKE_XRM_EASY_2015
 
@@ -63,9 +62,10 @@ namespace DataverseFakes.FakeMessageExecutors
             var entityLogicalName = upsertRequest.Target.LogicalName;
             var entityId = ctx.GetRecordUniqueId(upsertRequest.Target.ToEntityReferenceWithKeyAttributes(), validate: false);
 
-            ConcurrentDictionary<Guid, Entity> entityDict;
-            if (ctx.Data.TryGetValue(entityLogicalName, out entityDict) &&
-                entityDict.ContainsKey(entityId))
+            // An ordinary read, as in Dataverse: with transactions simulated it sees committed records only
+            // and does not wait, so two concurrent upserts of the same new record both choose create, and the
+            // second then fails as a duplicate once the first commits.
+            if (ctx.SnapshotRow(entityLogicalName, entityId) != null)
             {
                 recordCreated = false;
                 service.Update(upsertRequest.Target);

@@ -88,8 +88,7 @@ namespace DataverseFakes.FakeMessageExecutors
                 qe = (request.Query as QueryExpression).Clone();
                 entityName = qe.EntityName;
 
-                var linqQuery = XrmFakedContext.TranslateQueryExpressionToLinq(ctx, qe);
-                list = linqQuery.ToList();
+                list = ctx.ReadRows(qe, q => XrmFakedContext.TranslateQueryExpressionToLinq(ctx, q).ToList());
             }
             else if (request.Query is FetchExpression)
             {
@@ -98,8 +97,7 @@ namespace DataverseFakes.FakeMessageExecutors
                 qe = XrmFakedContext.TranslateFetchXmlDocumentToQueryExpression(ctx, xmlDoc);
                 entityName = qe.EntityName;
 
-                var linqQuery = XrmFakedContext.TranslateQueryExpressionToLinq(ctx, qe);
-                list = linqQuery.ToList();
+                list = ctx.ReadRows(qe, q => XrmFakedContext.TranslateQueryExpressionToLinq(ctx, q).ToList());
 
                 if (xmlDoc.IsAggregateFetchXml())
                 {
@@ -129,8 +127,7 @@ namespace DataverseFakes.FakeMessageExecutors
                 qe.TopCount = query.TopCount;
 
                 // QueryExpression now done... execute it!
-                var linqQuery = XrmFakedContext.TranslateQueryExpressionToLinq(ctx, qe);
-                list = linqQuery.ToList();
+                list = ctx.ReadRows(qe, q => XrmFakedContext.TranslateQueryExpressionToLinq(ctx, q).ToList());
             }
             else
             {

@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.0] - 2026-12-09
+
+### Added
+- **Transaction and row-lock simulation (opt-in)** - `XrmFakedContext.UseTransactionSimulation` makes each
+  top-level service call, with its synchronous plugin pipeline, one transaction. Records it writes are
+  locked (per record) until it ends and other writers wait; a failure rolls back everything it wrote.
+  Reads never wait and see the last committed data; FetchXML `no-lock` sees uncommitted data. Constraint
+  checks (alternate-key and id uniqueness, references, Restrict, hierarchy loops) wait like database
+  constraints, so a concurrent duplicate fails once the first writer commits. Read, Upsert and duplicate-key
+  behaviour was probed against a live organization. `LockTimeout` (default 30 s) turns an endless wait into
+  a timeout fault, and a deadlock fails one of the two transactions. Asynchronous steps run after the
+  commit. With the option on, `CreateMultiple` / `UpdateMultiple` / `UpsertMultiple` run every record's
+  pre-operation steps before any record is written, as Dataverse does.
+- **`RetrieveCurrentOrganizationRequest`** - returns an `OrganizationDetail` with web application,
+  organization service and data service endpoints built from the new `XrmFakedContext.OrganizationUrl`
+  (default `https://fakeorg.crm.dynamics.com/`).
+- **Entity name columns accept an object type code** - an `eq` / `ne` / `in` / `not-in` condition on
+  `sdkmessagefilter.primaryobjecttypecode` / `secondaryobjecttypecode`, or on any column whose metadata
+  type is `EntityName`, matches whether the condition or the stored value holds the table's logical name
+  or its `ObjectTypeCode` from the initialized metadata. FetchXML and QueryExpression.
+- **FetchXML `no-lock`** is read into `QueryExpression.NoLock`; with transaction simulation on, a no-lock
+  query returns uncommitted data.
+
+### Changed
+- **Duplicate alternate-key faults carry `DuplicateRecordEntityKey` (0x80060892)** as their error code, as
+  Dataverse's do. The message is unchanged.
+- **Late-bound tables with proxy types enabled** - `service.Create` no longer throws
+  `Couldnt find reflected type` for a table without a proxy class when the table is known from
+  initialized metadata or already holds records. A name known nowhere is still rejected. A table known
+  only from metadata can also be queried before it has records.
+
+### Fixed
+- **Plugin execution records and trace output under concurrent callers** - recording is now
+  synchronized. `PluginExecutions` returns a snapshot instead of a live view of the list.
+
 ## [1.3.2] - 2026-10-05
 
 Access team behavior now matches a live Dataverse org (verified against template-based access teams on

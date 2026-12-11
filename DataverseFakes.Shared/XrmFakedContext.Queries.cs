@@ -334,13 +334,8 @@ namespace DataverseFakes
             }
 
             var lst = new List<T>();
-            ConcurrentDictionary<Guid, Entity> entityDict;
-            if (!Data.TryGetValue(entityLogicalName, out entityDict))
-            {
-                return lst.AsQueryable(); //Empty list
-            }
 
-            foreach (var e in entityDict.Values)
+            foreach (var e in RowsOf(entityLogicalName))
             {
                 if (subClassType != null)
                 {
@@ -809,6 +804,9 @@ namespace DataverseFakes
             }
 
             query.Distinct = xlDoc.IsDistincFetchXml();
+
+            var noLock = xlDoc.Root.Attribute("no-lock")?.Value;
+            query.NoLock = noLock == "true" || noLock == "1";
 
             query.Criteria = xlDoc.ToCriteria(context);
 
@@ -3264,6 +3262,15 @@ namespace DataverseFakes
             foreach (var c in conditions)
             {
                 var cEntityName = sEntityName;
+
+                var entityNameMatch = context.TranslateEntityNameCondition(qe, sEntityName, c, entity, bIsOuter);
+                if (entityNameMatch != null)
+                {
+                    binaryExpression = op == LogicalOperator.And
+                        ? Expression.And(binaryExpression, entityNameMatch)
+                        : Expression.Or(binaryExpression, entityNameMatch);
+                    continue;
+                }
         //Create a new typed expression
         var typedExpression = new TypedConditionExpression(c)
         {
@@ -3993,7 +4000,13 @@ namespace DataverseFakes
                 return matchingIds; // No data, return empty set
             }
 
-            var allEntities = context.Data[entityName];
+            // Read through the transaction-aware view (the stored rows, or their committed versions inside a
+            // snapshot read).
+            var allEntities = new ConcurrentDictionary<Guid, Entity>();
+            foreach (var row in context.RowsOf(entityName))
+            {
+                allEntities[row.Id] = row;
+            }
 
             switch (operatorType)
             {

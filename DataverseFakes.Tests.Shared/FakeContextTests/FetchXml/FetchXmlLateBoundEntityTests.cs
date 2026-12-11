@@ -237,16 +237,16 @@ namespace DataverseFakes.Tests.FakeContextTests.FetchXml
 
             var service = context.GetOrganizationService();
 
-            // Now Create should throw because custom_widget is not in ProxyTypesAssembly
-            // Even though the entity type exists in Data, Create validates against ProxyTypesAssembly
+            // custom_widget has no proxy class, but it already holds a record, so it is a known late-bound table
             var newEntity = new Entity("custom_widget")
             {
                 Id = Guid.NewGuid(),
                 ["custom_name"] = "Widget 2"
             };
 
-            var ex = Assert.Throws<Exception>(() => service.Create(newEntity));
-            Assert.Contains("custom_widget", ex.Message);
+            var id = service.Create(newEntity);
+
+            Assert.Equal("Widget 2", service.Retrieve("custom_widget", id, new ColumnSet(true)).GetAttributeValue<string>("custom_name"));
         }
 
         /// <summary>

@@ -81,6 +81,13 @@ namespace DataverseFakes.FakeMessageExecutors
             }
 
             // Get stored entity
+            // With transactions simulated, lock the row first: the check then sees the committed version and
+            // no other transaction can change it before this update is written.
+            if (target.Id != Guid.Empty)
+            {
+                ctx.LockRowForWrite(target.LogicalName, target.Id);
+            }
+
             ConcurrentDictionary<Guid, Entity> entityDict;
             Entity storedEntity;
             if (!ctx.Data.TryGetValue(target.LogicalName, out entityDict) ||

@@ -60,10 +60,8 @@ namespace DataverseFakes.FakeMessageExecutors
 
             // Get the assignee's business unit to update owningbusinessunit
             EntityReference owningBusinessUnit = null;
-            ConcurrentDictionary<Guid, Entity> assigneeEntityDict;
-            Entity assigneeEntity;
-            if (ctx.Data.TryGetValue(assignee.LogicalName, out assigneeEntityDict) &&
-                assigneeEntityDict.TryGetValue(assignee.Id, out assigneeEntity))
+            var assigneeEntity = ctx.SnapshotRow(assignee.LogicalName, assignee.Id);
+            if (assigneeEntity != null)
             {
                 owningBusinessUnit = assigneeEntity.GetAttributeValue<EntityReference>("businessunitid");
             }
