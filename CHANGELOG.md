@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.4.0] - 2026-12-09
+## [1.4.0] - 2026-12-11
 
 ### Added
 - **Transaction and row-lock simulation (opt-in)** - `XrmFakedContext.UseTransactionSimulation` makes each
@@ -32,6 +32,12 @@ All notable changes to this project will be documented in this file.
   `Couldnt find reflected type` for a table without a proxy class when the table is known from
   initialized metadata or already holds records. A name known nowhere is still rejected. A table known
   only from metadata can also be queried before it has records.
+
+### Security
+- **Patched cryptography dependencies** - the `System.Security.Cryptography.Xml` pin moves from 8.0.4 to
+  8.0.5, which also brings `System.Security.Cryptography.Pkcs` 8.0.2 on net10 (GHSA-7hqp-7c5m-4vq6,
+  GHSA-c399-9853-6jmj, GHSA-r955-8q5j-3h83, GHSA-vrv5-2jg9-4mmr, GHSA-2fmv-rv2c-59x7, GHSA-846f-f764-76mx).
+  The build is now free of warnings.
 
 ### Fixed
 - **Plugin execution records and trace output under concurrent callers** - recording is now

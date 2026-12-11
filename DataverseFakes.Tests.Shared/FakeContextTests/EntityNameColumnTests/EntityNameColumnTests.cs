@@ -14,20 +14,20 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
     /// </summary>
     public class EntityNameColumnTests
     {
-        private const int MatterCode = 10501;
+        private const int ProjectCode = 10501;
 
         private readonly IOrganizationService _service;
-        private readonly Guid _matterFilterId;
+        private readonly Guid _projectFilterId;
         private readonly Guid _accountFilterId;
 
         public EntityNameColumnTests()
         {
             var context = new XrmFakedContext();
-            var matter = new EntityMetadata { LogicalName = "pwt_matter" };
-            matter.SetFieldValue("ObjectTypeCode", MatterCode);
-            context.InitializeMetadata(matter);
+            var project = new EntityMetadata { LogicalName = "new_project" };
+            project.SetFieldValue("ObjectTypeCode", ProjectCode);
+            context.InitializeMetadata(project);
             _service = context.GetOrganizationService();
-            _matterFilterId = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = "pwt_matter" });
+            _projectFilterId = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = "new_project" });
             _accountFilterId = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = "account" });
         }
 
@@ -42,28 +42,28 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public void FetchXml_condition_with_the_object_type_code_finds_the_row_and_returns_the_logical_name()
         {
             var fetch = "<fetch><entity name='sdkmessagefilter'><attribute name='primaryobjecttypecode' />" +
-                        $"<filter><condition attribute='primaryobjecttypecode' operator='eq' value='{MatterCode}' /></filter></entity></fetch>";
+                        $"<filter><condition attribute='primaryobjecttypecode' operator='eq' value='{ProjectCode}' /></filter></entity></fetch>";
 
             var row = _service.RetrieveMultiple(new FetchExpression(fetch)).Entities.Single();
 
-            Assert.Equal(_matterFilterId, row.Id);
-            Assert.Equal("pwt_matter", row.GetAttributeValue<string>("primaryobjecttypecode"));
+            Assert.Equal(_projectFilterId, row.Id);
+            Assert.Equal("new_project", row.GetAttributeValue<string>("primaryobjecttypecode"));
         }
 
         [Fact]
         public void QueryExpression_condition_accepts_the_code_as_number_or_text_and_the_logical_name()
         {
-            Assert.Equal(new[] { _matterFilterId }, Find(ConditionOperator.Equal, MatterCode));
-            Assert.Equal(new[] { _matterFilterId }, Find(ConditionOperator.Equal, MatterCode.ToString()));
-            Assert.Equal(new[] { _matterFilterId }, Find(ConditionOperator.Equal, "pwt_matter"));
+            Assert.Equal(new[] { _projectFilterId }, Find(ConditionOperator.Equal, ProjectCode));
+            Assert.Equal(new[] { _projectFilterId }, Find(ConditionOperator.Equal, ProjectCode.ToString()));
+            Assert.Equal(new[] { _projectFilterId }, Find(ConditionOperator.Equal, "new_project"));
         }
 
         [Fact]
         public void Not_equal_in_and_not_in_resolve_the_code_too()
         {
-            Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotEqual, MatterCode));
-            Assert.Equal(2, Find(ConditionOperator.In, MatterCode, "account").Length);
-            Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotIn, MatterCode.ToString()));
+            Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotEqual, ProjectCode));
+            Assert.Equal(2, Find(ConditionOperator.In, ProjectCode, "account").Length);
+            Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotIn, ProjectCode.ToString()));
         }
 
         [Fact]
@@ -75,12 +75,12 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         [Fact]
         public void A_row_that_stores_the_code_is_found_by_the_logical_name()
         {
-            var storedAsCode = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = MatterCode });
+            var storedAsCode = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = ProjectCode });
 
-            var found = Find(ConditionOperator.Equal, "pwt_matter");
+            var found = Find(ConditionOperator.Equal, "new_project");
 
             Assert.Contains(storedAsCode, found);
-            Assert.Contains(_matterFilterId, found);
+            Assert.Contains(_projectFilterId, found);
         }
 
         [Fact]
@@ -88,7 +88,7 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         {
             var stepId = _service.Create(new Entity("sdkmessageprocessingstep")
             {
-                ["sdkmessagefilterid"] = new EntityReference("sdkmessagefilter", _matterFilterId)
+                ["sdkmessagefilterid"] = new EntityReference("sdkmessagefilter", _projectFilterId)
             });
             _service.Create(new Entity("sdkmessageprocessingstep")
             {
@@ -97,7 +97,7 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
             var query = new QueryExpression("sdkmessageprocessingstep") { ColumnSet = new ColumnSet(false) };
             var link = query.AddLink("sdkmessagefilter", "sdkmessagefilterid", "sdkmessagefilterid");
             link.EntityAlias = "f";
-            link.LinkCriteria.AddCondition("primaryobjecttypecode", ConditionOperator.Equal, MatterCode);
+            link.LinkCriteria.AddCondition("primaryobjecttypecode", ConditionOperator.Equal, ProjectCode);
 
             Assert.Equal(stepId, _service.RetrieveMultiple(query).Entities.Single().Id);
         }
@@ -109,7 +109,7 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
             var query = new QueryExpression("sdkmessageprocessingstep") { ColumnSet = new ColumnSet(false) };
             var link = query.AddLink("sdkmessagefilter", "sdkmessagefilterid", "sdkmessagefilterid", JoinOperator.LeftOuter);
             link.EntityAlias = "f";
-            link.LinkCriteria.AddCondition("primaryobjecttypecode", ConditionOperator.Equal, MatterCode);
+            link.LinkCriteria.AddCondition("primaryobjecttypecode", ConditionOperator.Equal, ProjectCode);
 
             Assert.Contains(_service.RetrieveMultiple(query).Entities, e => e.Id == withoutFilter);
         }
@@ -117,14 +117,14 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         [Fact]
         public void The_secondary_column_and_a_linked_FetchXml_condition_resolve_the_code()
         {
-            var secondary = _service.Create(new Entity("sdkmessagefilter") { ["secondaryobjecttypecode"] = "pwt_matter" });
+            var secondary = _service.Create(new Entity("sdkmessagefilter") { ["secondaryobjecttypecode"] = "new_project" });
             var stepId = _service.Create(new Entity("sdkmessageprocessingstep")
             {
                 ["sdkmessagefilterid"] = new EntityReference("sdkmessagefilter", secondary)
             });
             var fetch = "<fetch><entity name='sdkmessageprocessingstep'><attribute name='sdkmessageprocessingstepid' />" +
                         "<link-entity name='sdkmessagefilter' from='sdkmessagefilterid' to='sdkmessagefilterid' alias='f'>" +
-                        $"<filter><condition attribute='secondaryobjecttypecode' operator='eq' value='{MatterCode}' /></filter>" +
+                        $"<filter><condition attribute='secondaryobjecttypecode' operator='eq' value='{ProjectCode}' /></filter>" +
                         "</link-entity></entity></fetch>";
 
             Assert.Equal(stepId, _service.RetrieveMultiple(new FetchExpression(fetch)).Entities.Single().Id);
@@ -134,17 +134,17 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public void A_column_whose_metadata_type_is_EntityName_resolves_the_code()
         {
             var context = new XrmFakedContext();
-            var matter = new EntityMetadata { LogicalName = "pwt_matter" };
-            matter.SetFieldValue("ObjectTypeCode", MatterCode);
-            var target = new EntityNameAttributeMetadata { LogicalName = "pwt_targettable" };
-            var rule = new EntityMetadata { LogicalName = "pwt_rule" };
+            var project = new EntityMetadata { LogicalName = "new_project" };
+            project.SetFieldValue("ObjectTypeCode", ProjectCode);
+            var target = new EntityNameAttributeMetadata { LogicalName = "new_targettable" };
+            var rule = new EntityMetadata { LogicalName = "new_rule" };
             rule.SetAttributeCollection(new AttributeMetadata[] { target });
-            context.InitializeMetadata(new[] { matter, rule });
+            context.InitializeMetadata(new[] { project, rule });
             var service = context.GetOrganizationService();
-            var id = service.Create(new Entity("pwt_rule") { ["pwt_targettable"] = "pwt_matter" });
-            service.Create(new Entity("pwt_rule") { ["pwt_targettable"] = "account" });
-            var query = new QueryExpression("pwt_rule");
-            query.Criteria.AddCondition("pwt_targettable", ConditionOperator.Equal, MatterCode);
+            var id = service.Create(new Entity("new_rule") { ["new_targettable"] = "new_project" });
+            service.Create(new Entity("new_rule") { ["new_targettable"] = "account" });
+            var query = new QueryExpression("new_rule");
+            query.Criteria.AddCondition("new_targettable", ConditionOperator.Equal, ProjectCode);
 
             Assert.Equal(id, service.RetrieveMultiple(query).Entities.Single().Id);
         }
@@ -153,19 +153,19 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public void A_registered_step_fires_for_a_filter_that_stores_the_logical_name()
         {
             var context = new XrmFakedContext { UsePipelineSimulation = true };
-            var matter = new EntityMetadata { LogicalName = "pwt_matter" };
-            matter.SetFieldValue("ObjectTypeCode", MatterCode);
-            context.InitializeMetadata(matter);
+            var project = new EntityMetadata { LogicalName = "new_project" };
+            project.SetFieldValue("ObjectTypeCode", ProjectCode);
+            context.InitializeMetadata(project);
             var fired = 0;
             context.RegisterPluginStep<CountingPlugin>("Create", new CountingPlugin(() => fired++),
-                ProcessingStepStage.Preoperation, primaryEntityTypeCode: MatterCode);
+                ProcessingStepStage.Preoperation, primaryEntityTypeCode: ProjectCode);
             var service = context.GetOrganizationService();
             foreach (var filter in context.CreateQuery("sdkmessagefilter").ToList())
             {
-                service.Update(new Entity("sdkmessagefilter", filter.Id) { ["primaryobjecttypecode"] = "pwt_matter" });
+                service.Update(new Entity("sdkmessagefilter", filter.Id) { ["primaryobjecttypecode"] = "new_project" });
             }
 
-            service.Create(new Entity("pwt_matter"));
+            service.Create(new Entity("new_project"));
             service.Create(new Entity("account"));
 
             Assert.Equal(1, fired);

@@ -355,11 +355,11 @@ namespace DataverseFakes.Tests.Transactions
                 var holder = HoldParentLock(context, parent, lockHeld, release);
 
                 // The record still matches by its committed name.
-                Assert.Equal(1, org.RetrieveMultiple(byOriginalName).Entities.Count);
+                Assert.Single(org.RetrieveMultiple(byOriginalName).Entities);
 
                 release.Set();
                 Assert.True(holder.Wait(TestWait));
-                Assert.Equal(0, org.RetrieveMultiple(byOriginalName).Entities.Count);
+                Assert.Empty(org.RetrieveMultiple(byOriginalName).Entities);
             }
 
             // A record another transaction is creating is not there until it commits.
@@ -659,11 +659,11 @@ namespace DataverseFakes.Tests.Transactions
                 Assert.True(moved.Wait(TestWait));
 
                 // The move is not committed, so the leaf is still under the root.
-                Assert.Equal(1, org.RetrieveMultiple(underRoot).Entities.Count);
+                Assert.Single(org.RetrieveMultiple(underRoot).Entities);
 
                 release.Set();
                 Assert.True(mover.Wait(TestWait));
-                Assert.Equal(0, org.RetrieveMultiple(underRoot).Entities.Count);
+                Assert.Empty(org.RetrieveMultiple(underRoot).Entities);
             }
         }
 
