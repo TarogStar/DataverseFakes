@@ -3,6 +3,7 @@ using Microsoft.Xrm.Sdk.Messages;
 using System;
 using System.Collections.Generic;
 using System.ServiceModel;
+using DataverseFakes.Transactions;
 
 namespace DataverseFakes.FakeMessageExecutors
 {
@@ -62,7 +63,36 @@ namespace DataverseFakes.FakeMessageExecutors
             // UpdateMultiple is transactional - all succeed or all fail
             try
             {
-                foreach (var entity in targets.Entities)
+                if (ctx.UseTransactionSimulation)
+                {
+                    // As in Dataverse, every record's pre-operation steps run before any record is written.
+                    ctx.RunInTransaction(() =>
+                    {
+                        var pending = new List<PendingWrite>();
+                        foreach (var entity in targets.Entities)
+                        {
+                            if (entity == null)
+                            {
+                                throw new FaultException<OrganizationServiceFault>(
+                                    new OrganizationServiceFault(),
+                                    "UpdateMultipleRequest 'Targets' collection cannot contain null entities.");
+                            }
+
+                            if (entity.Id == Guid.Empty)
+                            {
+                                throw new FaultException<OrganizationServiceFault>(
+                                    new OrganizationServiceFault(),
+                                    "UpdateMultipleRequest requires all entities to have a valid Id.");
+                            }
+
+                            pending.Add(ctx.BeginUpdate(entity));
+                        }
+
+                        pending.ForEach(p => p.Store());
+                        pending.ForEach(p => p.Post());
+                    });
+                }
+                else foreach (var entity in targets.Entities)
                 {
                     if (entity == null)
                     {
@@ -86,8 +116,7 @@ namespace DataverseFakes.FakeMessageExecutors
             }
             catch (Exception ex)
             {
-                // In a real transactional scenario, this would rollback
-                // For now, we'll just throw the exception
+                // The writes are rolled back only when XrmFakedContext.UseTransactionSimulation is on.
                 throw new FaultException<OrganizationServiceFault>(
                     new OrganizationServiceFault { Message = $"UpdateMultiple operation failed: {ex.Message}" },
                     ex.Message);

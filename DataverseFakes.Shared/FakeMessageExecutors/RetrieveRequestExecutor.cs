@@ -99,10 +99,8 @@ namespace DataverseFakes.FakeMessageExecutors
             var id = context.GetRecordUniqueId(request.Target);
 
             //Entity logical name exists, so , check if the requested entity exists
-            ConcurrentDictionary<Guid, Entity> entityDict;
-            Entity foundEntity;
-            if (context.Data.TryGetValue(entityName, out entityDict) && entityDict != null
-                && entityDict.TryGetValue(id, out foundEntity))
+            Entity foundEntity = context.SnapshotRow(entityName, id);
+            if (foundEntity != null)
             {
                 //Return the subset of columns requested only
                 var reflectedType = context.FindReflectedType(entityName);

@@ -114,18 +114,14 @@ namespace DataverseFakes.FakeMessageExecutors
                     var toEntityName = isFrom1to2 ? fakeRelationShip.Entity2LogicalName : fakeRelationShip.Entity1LogicalName;
 
                     //Check records exist
-                    var targetExists = ctx.CreateQuery(fromEntityName)
-                                                .Where(e => e.Id == targetId)
-                                                .FirstOrDefault() != null;
+                    var targetExists = RecordExists(ctx, fromEntityName, targetId);
 
                     if (!targetExists)
                     {
                         throw new Exception(string.Format("{0} with Id {1} doesn't exist", fromEntityName, targetId.ToString()));
                     }
 
-                    var relatedExists = ctx.CreateQuery(toEntityName)
-                                                .Where(e => e.Id == relatedEntityId)
-                                                .FirstOrDefault() != null;
+                    var relatedExists = RecordExists(ctx, toEntityName, relatedEntityId);
 
                     if (!relatedExists)
                     {
@@ -141,7 +137,29 @@ namespace DataverseFakes.FakeMessageExecutors
                         }
                     };
 
-                    service.Create(association);
+                    if (ctx.UseTransactionSimulation)
+                    {
+                        // Check both records again in the same step as the intersect row's write, as a foreign key
+                        // would, so a record deleted by another transaction meanwhile cannot be left associated.
+                        var pending = ctx.BeginCreate(association, () =>
+                        {
+                            if (!RecordExists(ctx, fromEntityName, targetId))
+                            {
+                                throw new Exception(string.Format("{0} with Id {1} doesn't exist", fromEntityName, targetId.ToString()));
+                            }
+
+                            if (!RecordExists(ctx, toEntityName, relatedEntityId))
+                            {
+                                throw new Exception(string.Format("{0} with Id {1} doesn't exist", toEntityName, relatedEntityId.ToString()));
+                            }
+                        });
+                        pending.Store();
+                        pending.Post();
+                    }
+                    else
+                    {
+                        service.Create(association);
+                    }
                 }
                 else
                 {
@@ -158,6 +176,15 @@ namespace DataverseFakes.FakeMessageExecutors
             }
 
             return new AssociateResponse();
+        }
+
+        private static bool RecordExists(XrmFakedContext ctx, string logicalName, Guid id)
+        {
+            // With transactions simulated this is a constraint check, as a foreign key on the intersect row: it
+            // waits for a record another transaction is creating or deleting.
+            return ctx.UseTransactionSimulation
+                ? ctx.ConstraintRow(logicalName, id) != null
+                : ctx.CreateQuery(logicalName).Where(e => e.Id == id).FirstOrDefault() != null;
         }
 
         /// <summary>

@@ -81,6 +81,10 @@ context.Initialize(new List<Entity> { account });
 var service = context.GetOrganizationService();
 ```
 
+Late-bound tables can be used in the same context. A table without a proxy class is accepted when it is
+known from `InitializeMetadata` or already holds records; a name known nowhere is rejected, as it would
+be in Dataverse.
+
 ### Testing Workflow Activities
 
 ```csharp
@@ -129,6 +133,78 @@ context.RegisterPluginStep<AccountPlugin>("Create", ProcessingStepStage.Postoper
 
 service.Create(new Entity("account") { ["name"] = "Contoso" }); // AccountPlugin runs automatically
 ```
+
+---
+
+## Transactions and Row Locks
+
+Off by default. `UseTransactionSimulation` makes service calls behave as database transactions, so a
+test can call the service from several threads and see the blocking, ordering and rollback Dataverse
+would produce.
+
+```csharp
+var context = new XrmFakedContext
+{
+    UsePipelineSimulation = true,
+    UseTransactionSimulation = true,
+    LockTimeout = TimeSpan.FromSeconds(5)   // default 30 s
+};
+context.RegisterPluginStep<NumberingPlugin>("Create", ProcessingStepStage.Preoperation);
+var service = context.GetOrganizationService();
+
+Parallel.For(0, 8, i => service.Create(new Entity("pwt_child") { ["pwt_parentid"] = parentRef }));
+```
+
+> **Use it only in the tests that need it.** It adds locking work to every call, and a caller that is
+> blocked really waits, so a suite that turns it on everywhere runs slower for no benefit.
+
+What it does (the read, Upsert and duplicate-key behaviour was probed in a live organization on 2026-12-11):
+
+| Behaviour | Detail |
+|-----------|--------|
+| One transaction per call | Each top-level service call is a transaction, together with the synchronous plugin steps it triggers and every service call those plugins make. `ExecuteMultiple` is the exception: each inner request commits on its own. |
+| Row locks | A record that is created, updated (an empty update counts) or deleted is locked until the transaction ends. The lock covers that one record, never the table. Another transaction that writes the same record waits. |
+| Reads | `Retrieve`, `RetrieveMultiple` (including linked tables and hierarchy conditions), addressing a record by alternate key, and the record lookups of `Upsert` and `Assign` never wait. They see every record as last committed: a record another transaction has changed shows its earlier values, one it is creating is not there, one it is deleting still is. A transaction sees its own changes. |
+| No-lock reads | FetchXML `no-lock="true"` and `QueryExpression.NoLock` do not wait either, and return uncommitted data. |
+| Constraint checks | Checks that enforce data rules behave like database constraints and wait for a record another transaction is writing when it affects the outcome: alternate-key and record-id uniqueness, reference validation (`ValidateReferences`), Restrict and cascade child lookup, and hierarchy loops. This includes references given by alternate key and the record checks of `Associate`. A write's final checks and the write itself happen as one step, so two transactions cannot both store the same key, and a record cannot be added under a parent another transaction is deleting. |
+| Upsert | Its lookup is an ordinary read, so when another transaction is creating the same record (by id or alternate key), Upsert chooses create; the create waits for that transaction and then fails as a duplicate (`DuplicateRecordEntityKey`, 0x80060892, for an alternate key). |
+| Rollback | If the call throws, everything the transaction created, updated or deleted is restored. This also gives `ExecuteTransaction` and the bulk messages a real rollback. |
+| Asynchronous steps | Run after the transaction has committed and outside it, so each service call they make locks and releases at once. An exception they throw still reaches the caller, but the committed data stays. |
+| Bulk messages | `CreateMultiple`, `UpdateMultiple` and `UpsertMultiple` run the pre-operation steps of every record, then write every record, then run the post-operation steps, so a pre-operation step does not see the other records of the same request. |
+| Timeout | A lock wait longer than `LockTimeout` throws a `FaultException<OrganizationServiceFault>` ("Lock wait timed out ..."). |
+| Deadlock | Two transactions waiting on each other's records: one fails at once with a deadlock fault and is rolled back, the other continues. |
+| Direct plugin runs | `ExecutePluginWith*` for a pre-operation or synchronous post-operation step is one transaction too. |
+
+Not covered:
+
+- **Direct access to `context.Data`** bypasses locks, committed reads and rollback, as do `Initialize`
+  and `context.CreateQuery`. Use them to seed and to assert, not as the code under test. (`Initialize`
+  called from inside a running transaction, such as from a plugin, does take part in it.)
+- **Messages that edit stored records without going through Create, Update or Delete** are not locked
+  or rolled back.
+- **Reads are serialized with lock changes.** A read holds the lock table while it runs, so it sees one
+  consistent picture; meanwhile other callers wait to take or release locks. Concurrent queries
+  therefore run one at a time.
+- **Reference checks wait** for a referenced record another transaction is writing. This is how a
+  database foreign key behaves; it has not been probed against Dataverse.
+- **A concurrent duplicate record id** (two transactions creating, or upserting, the same new id) fails
+  with the fake's existing `InvalidOperationException` ("There is already a record …"); Dataverse's error
+  for this case has not been probed.
+- **A plugin's Target on Create** is the stored record itself when the option is off (an existing
+  behaviour); with the option on, post-operation and asynchronous steps get a copy.
+- **Reference checks need `ValidateReferences`.** Without it a record can be added under a parent that a
+  concurrent delete is removing, as it could be added under a parent that does not exist.
+- **Lookup display names** (`EntityReference.Name` on retrieved records) and related records retrieved
+  with `RelatedEntitiesQuery` are read as stored, so they can show another transaction's uncommitted data.
+- **`UpsertMultiple` with the same new id twice** fails as a duplicate, because every record of the
+  request is prepared before any is written. Without the option the second entry updates the first.
+- **Bulk messages and N:N associations call the store directly.** With the option on, `CreateMultiple` /
+  `UpdateMultiple` / `UpsertMultiple` and the intersect rows of `Associate` no longer go through
+  `service.Create` / `service.Update`, so FakeItEasy call assertions or overrides on those methods do
+  not see the individual records.
+- **A plugin that calls the service from another thread** runs that call as a separate transaction. It
+  waits on its own parent's locks and fails with a timeout.
+- **Pre-validation steps** run inside the transaction (Dataverse runs them before it starts).
 
 ---
 
@@ -229,7 +305,7 @@ DataverseFakes supports **70+ standard CRM messages**:
 | **Sales** | QualifyLead, WinOpportunity, LoseOpportunity, CloseQuote, WinQuote, ReviseQuote, CloseIncident |
 | **Entity Metadata** | CreateEntity, UpdateEntity, DeleteEntity, RetrieveEntity, RetrieveAllEntities, RetrieveAttribute, CreateAttribute, UpdateAttribute, DeleteAttribute, RetrieveRelationship, RetrieveMetadataChanges |
 | **OptionSet Metadata** | CreateOptionSet, UpdateOptionSet, DeleteOptionSet, RetrieveOptionSet, RetrieveAllOptionSets, InsertOptionValue, UpdateOptionValue, InsertStatusValue, UpdateStateValue |
-| **Utility** | WhoAmI, RetrieveVersion, CalculateRollupField, InitializeFrom, FetchXmlToQueryExpression, SendEmail, PublishXml |
+| **Utility** | WhoAmI, RetrieveCurrentOrganization (endpoints only, url from `context.OrganizationUrl`), RetrieveVersion, CalculateRollupField, InitializeFrom, FetchXmlToQueryExpression, SendEmail, PublishXml |
 
 ---
 
@@ -257,6 +333,13 @@ Assert.Contains(expectedId, ids);
 | **Date** | Today, Yesterday, Tomorrow, Last7Days, LastXDays, NextXDays, ThisWeek, ThisMonth, ThisYear, and many more |
 | **Fiscal** | InFiscalYear, InFiscalPeriod, ThisFiscalPeriod, LastFiscalPeriod, NextFiscalPeriod |
 | **Any/All** | JoinOperator.Any, NotAny, All, NotAll (subquery-style filters) |
+
+### Entity Name Columns
+
+A condition (`eq`, `ne`, `in`, `not-in`) on `sdkmessagefilter.primaryobjecttypecode` /
+`secondaryobjecttypecode`, or on any column whose metadata type is `EntityName`, accepts either the
+table's logical name or its object type code, as Dataverse does. The code is resolved through the
+`ObjectTypeCode` of the initialized `EntityMetadata`. The column is returned as it was stored.
 
 ### FetchXML Aggregates
 
@@ -301,6 +384,7 @@ service.Execute(new UpsertRequest { Target = upsert });
 | Complex Aggregations | Some complex FetchXML aggregations may not match Dataverse behavior exactly |
 | Calculated Fields | Require manual setup via `CalculateRollupFieldRequest` |
 | Business Rules | Client-side business rules are not simulated |
+| Transactions | Service calls are not transactional and take no row locks unless `UseTransactionSimulation` is on; see [Transactions and Row Locks](#transactions-and-row-locks) for what that covers |
 | Real-time Workflows | Workflows and flows are not automatically triggered |
 | File/Image Attributes | Limited support for file and image column types |
 | OOB cascade rules | Out-of-box cascade behaviors are not built in — register them with `AddCascadeDeleteRelationship(...)` or supply `CascadeConfiguration` via `InitializeMetadata` |

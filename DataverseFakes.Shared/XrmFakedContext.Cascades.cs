@@ -150,15 +150,12 @@ namespace DataverseFakes
                 var visited = new HashSet<Guid> { recordId };
                 var currentId = proposedParentId;
 
-                ConcurrentDictionary<Guid, Entity> entityTable;
-                if (!Data.TryGetValue(record.LogicalName, out entityTable))
-                {
-                    continue; // No data for this entity type yet — no chain to walk.
-                }
-
                 while (currentId != Guid.Empty)
                 {
-                    if (!entityTable.TryGetValue(currentId, out var ancestor))
+                    // A constraint check: an ancestor another transaction is re-parenting is waited for, so
+                    // two transactions closing a loop from both ends cannot both pass.
+                    var ancestor = ConstraintRow(record.LogicalName, currentId);
+                    if (ancestor == null)
                     {
                         break; // Ancestor doesn't exist in store; chain ends here.
                     }
@@ -263,22 +260,19 @@ namespace DataverseFakes
         /// </summary>
         internal List<Guid> FindCascadeChildren(CascadeRule rule, Guid parentId)
         {
-            var result = new List<Guid>();
-            ConcurrentDictionary<Guid, Entity> childTable;
-            if (!Data.TryGetValue(rule.ReferencingEntity, out childTable) || childTable == null)
-            {
-                return result;
-            }
-
-            foreach (var child in childTable.Values)
-            {
-                var lookup = child.GetAttributeValue<EntityReference>(rule.ReferencingAttribute);
-                if (lookup != null && lookup.Id == parentId)
-                {
-                    result.Add(child.Id);
-                }
-            }
-            return result;
+            // A constraint check: a child another transaction is still adding, moving or deleting counts
+            // only once that transaction has finished.
+            return ConstraintRead(
+                rule.ReferencingEntity,
+                () => RowsOf(rule.ReferencingEntity)
+                    .Where(child =>
+                    {
+                        var lookup = child.GetAttributeValue<EntityReference>(rule.ReferencingAttribute);
+                        return lookup != null && lookup.Id == parentId;
+                    })
+                    .Select(child => child.Id)
+                    .ToList(),
+                children => children);
         }
 
         /// <summary>
@@ -364,9 +358,7 @@ namespace DataverseFakes
                         visited.Add(childId);
 
                         // Child may already have been removed by another cascade branch.
-                        ConcurrentDictionary<Guid, Entity> childTable;
-                        if (Data.TryGetValue(rule.ReferencingEntity, out childTable)
-                            && childTable.ContainsKey(childId))
+                        if (ConstraintRow(rule.ReferencingEntity, childId) != null)
                         {
                             service.Delete(rule.ReferencingEntity, childId);
                         }

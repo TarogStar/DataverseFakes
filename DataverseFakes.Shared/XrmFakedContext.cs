@@ -54,7 +54,18 @@ namespace DataverseFakes
         /// The outer dictionary is keyed by entity logical name, and the inner dictionary maps entity GUIDs to Entity objects.
         /// This is a thread-safe concurrent dictionary to support parallel operations.
         /// </summary>
+        /// <remarks>
+        /// Reading or changing this store directly bypasses the service: no plugin pipeline runs and, with
+        /// <see cref="UseTransactionSimulation"/>, no row lock is taken, nothing is rolled back and
+        /// uncommitted records are visible. Use it to seed data and to assert on results.
+        /// </remarks>
         public ConcurrentDictionary<string, ConcurrentDictionary<Guid, Entity>> Data { get; set; }
+
+        /// <summary>
+        /// Gets or sets the url of the faked organization's web application, returned by
+        /// <c>RetrieveCurrentOrganizationRequest</c>. Defaults to <c>https://fakeorg.crm.dynamics.com/</c>.
+        /// </summary>
+        public string OrganizationUrl { get; set; } = "https://fakeorg.crm.dynamics.com/";
 
         /// <summary>
         /// Lock object used to ensure thread safety for complex operations on the Data dictionary
@@ -541,7 +552,7 @@ namespace DataverseFakes
         /// </remarks>
         public static void FakeExecute(XrmFakedContext context, IOrganizationService fakedService)
         {
-            Func<OrganizationRequest, OrganizationResponse> execute = (req) =>
+            Func<OrganizationRequest, OrganizationResponse> executeCore = (req) =>
             {
                 if (context.ExecutionMocks.ContainsKey(req.GetType()))
                     return context.ExecutionMocks[req.GetType()].Invoke(req);
@@ -556,6 +567,12 @@ namespace DataverseFakes
 
                 throw PullRequestException.NotImplementedOrganizationRequest(req.GetType());
             };
+
+            // Each request is one transaction, except ExecuteMultiple whose inner requests commit separately.
+            Func<OrganizationRequest, OrganizationResponse> execute = (req) =>
+                req is ExecuteMultipleRequest
+                    ? executeCore(req)
+                    : context.RunInTransaction(() => executeCore(req));
 
             // Compute the result inside ReturnsLazily: passing it from Invokes via a captured
             // variable races when the service is called concurrently.
@@ -582,7 +599,7 @@ namespace DataverseFakes
                             Relationship = relationship,
                             RelatedEntities = entityCollection
                         };
-                        context.FakeMessageExecutors[typeof(AssociateRequest)].Execute(request, context);
+                        context.RunInTransaction(() => context.FakeMessageExecutors[typeof(AssociateRequest)].Execute(request, context));
                     }
                     else
                         throw PullRequestException.NotImplementedOrganizationRequest(typeof(AssociateRequest));
@@ -608,7 +625,7 @@ namespace DataverseFakes
                             Relationship = relationship,
                             RelatedEntities = entityCollection
                         };
-                        context.FakeMessageExecutors[typeof(DisassociateRequest)].Execute(request, context);
+                        context.RunInTransaction(() => context.FakeMessageExecutors[typeof(DisassociateRequest)].Execute(request, context));
                     }
                     else
                         throw PullRequestException.NotImplementedOrganizationRequest(typeof(DisassociateRequest));

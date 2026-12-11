@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.ServiceModel;
+using DataverseFakes.Transactions;
 
 namespace DataverseFakes.FakeMessageExecutors
 {
@@ -65,7 +66,31 @@ namespace DataverseFakes.FakeMessageExecutors
             // We'll simulate this by collecting all creates and only committing if all succeed
             try
             {
-                foreach (var entity in targets.Entities)
+                if (ctx.UseTransactionSimulation)
+                {
+                    // Dataverse runs the per-record Create pre-operation steps for every record before
+                    // any record is written, so a step never sees the other records of the same request.
+                    var pending = new List<PendingWrite>();
+                    ctx.RunInTransaction(() =>
+                    {
+                        foreach (var entity in targets.Entities)
+                        {
+                            if (entity == null)
+                            {
+                                throw new FaultException<OrganizationServiceFault>(
+                                    new OrganizationServiceFault(),
+                                    "CreateMultipleRequest 'Targets' collection cannot contain null entities.");
+                            }
+
+                            pending.Add(ctx.BeginCreate(entity));
+                        }
+
+                        pending.ForEach(p => p.Store());
+                        pending.ForEach(p => p.Post());
+                    });
+                    createdIds.AddRange(pending.Select(p => p.Id));
+                }
+                else foreach (var entity in targets.Entities)
                 {
                     if (entity == null)
                     {
@@ -87,9 +112,7 @@ namespace DataverseFakes.FakeMessageExecutors
             }
             catch (Exception ex)
             {
-                // In a real transactional scenario, this would rollback
-                // For now, we'll just throw the exception
-                // Note: DataverseFakes doesn't support full transaction rollback by default
+                // The writes are rolled back only when XrmFakedContext.UseTransactionSimulation is on.
                 throw new FaultException<OrganizationServiceFault>(
                     new OrganizationServiceFault { Message = $"CreateMultiple operation failed: {ex.Message}" },
                     ex.Message);

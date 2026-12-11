@@ -30,6 +30,8 @@ namespace DataverseFakes
         /// </summary>
         protected StringBuilder _trace { get; set; }
 
+        private readonly object _traceLock = new object();
+
         /// <summary>
         /// Initializes a new instance of the <see cref="XrmFakedTracingService"/> class.
         /// Creates an empty trace buffer ready to capture trace messages.
@@ -73,7 +75,10 @@ namespace DataverseFakes
             {
                 Console.WriteLine(format, args);
 
-                _trace.AppendLine(string.Format(format, args));
+                lock (_traceLock)
+                {
+                    _trace.AppendLine(string.Format(format, args));
+                }
             };
         }
 
@@ -95,7 +100,10 @@ namespace DataverseFakes
         /// </example>
         public string DumpTrace()
         {
-            return _trace.ToString();
+            lock (_traceLock)
+            {
+                return _trace.ToString();
+            }
         }
     }
 }

@@ -583,7 +583,18 @@ namespace DataverseFakes
             {
                 var primaryObjectTypeCode = p.GetAttributeValue<AliasedValue>("sdkmessagefilter.primaryobjecttypecode");
 
-                return primaryObjectTypeCode == null || entityTypeCode.HasValue && (int)primaryObjectTypeCode.Value == entityTypeCode.Value;
+                if (primaryObjectTypeCode == null)
+                {
+                    return true;
+                }
+
+                // The filter may hold the table's object type code or, as Dataverse returns it, its logical name.
+                if (primaryObjectTypeCode.Value is string)
+                {
+                    return EntityNamesFor(primaryObjectTypeCode.Value).Contains(entity.LogicalName, StringComparer.OrdinalIgnoreCase);
+                }
+
+                return entityTypeCode.HasValue && Convert.ToInt32(primaryObjectTypeCode.Value) == entityTypeCode.Value;
             });
 
             // Note: Filtering on attributes is handled in ExecutePipelinePlugins where we have access to the target entity

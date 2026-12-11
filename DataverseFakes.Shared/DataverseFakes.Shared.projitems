@@ -16,6 +16,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)Models\**\*.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Permissions\**\*.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)Services\**\*.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)Transactions\**\*.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)*.cs" />
   </ItemGroup>
 </Project>

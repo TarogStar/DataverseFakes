@@ -285,7 +285,15 @@ namespace DataverseFakes
                     plugin.Execute(fakedServiceProvider);
                 });
 
-            fakedPlugin.Execute(fakedServiceProvider); //Execute the plugin
+            if (ctx.IsInTransaction)
+            {
+                // A synchronous step runs inside the caller's transaction (or its own when run directly).
+                RunInTransaction(() => fakedPlugin.Execute(fakedServiceProvider));
+            }
+            else
+            {
+                fakedPlugin.Execute(fakedServiceProvider); //Execute the plugin
+            }
             return fakedPlugin;
         }
 

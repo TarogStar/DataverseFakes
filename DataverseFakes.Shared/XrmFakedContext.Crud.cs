@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.ServiceModel;
+using DataverseFakes.Transactions;
 
 namespace DataverseFakes
 {
@@ -67,6 +68,17 @@ namespace DataverseFakes
         /// </exception>
         public Guid GetRecordUniqueId(EntityReference record, bool validate = true)
         {
+            return GetRecordUniqueId(record, validate, false);
+        }
+
+        /// <summary>
+        /// Resolves a record id as <see cref="GetRecordUniqueId(EntityReference, bool)"/>. With
+        /// <paramref name="forConstraint"/>, an alternate-key lookup is a constraint check (see
+        /// <see cref="ConstraintRead{T}"/>) that waits for a matching record another transaction is writing,
+        /// instead of an ordinary read.
+        /// </summary>
+        internal Guid GetRecordUniqueId(EntityReference record, bool validate, bool forConstraint)
+        {
             if (string.IsNullOrWhiteSpace(record.LogicalName))
             {
                 throw new InvalidOperationException("The entity logical name must not be null or empty.");
@@ -96,14 +108,16 @@ namespace DataverseFakes
                     {
                         if (record.KeyAttributes.Keys.Count == key.KeyAttributes.Length && key.KeyAttributes.All(x => record.KeyAttributes.Keys.Contains(x)))
                         {
-                            ConcurrentDictionary<Guid, Entity> entityDict;
-                            if (Data.TryGetValue(record.LogicalName, out entityDict))
+                            // Addressing a record by its key is an ordinary read: it sees committed records only
+                            // and never waits (an Upsert whose key another transaction is inserting creates).
+                            // Validating a reference given by key is a constraint check and waits instead.
+                            Func<Entity> findByKey = () => RowsOf(record.LogicalName).SingleOrDefault(x => record.KeyAttributes.All(k => x.Attributes.ContainsKey(k.Key) && x.Attributes[k.Key] != null && x.Attributes[k.Key].Equals(k.Value)));
+                            var matchedRecord = forConstraint
+                                ? ConstraintRead(record.LogicalName, findByKey, match => match == null ? Enumerable.Empty<Guid>() : new[] { match.Id })
+                                : SnapshotRead(findByKey);
+                            if (matchedRecord != null)
                             {
-                                var matchedRecord = entityDict.Values.SingleOrDefault(x => record.KeyAttributes.All(k => x.Attributes.ContainsKey(k.Key) && x.Attributes[k.Key] != null && x.Attributes[k.Key].Equals(k.Value)));
-                                if (matchedRecord != null)
-                                {
-                                    return matchedRecord.Id;
-                                }
+                                return matchedRecord.Id;
                             }
                             if (validate)
                             {
@@ -148,10 +162,9 @@ namespace DataverseFakes
                 return null;
             }
 
-            ConcurrentDictionary<Guid, Entity> entityDict;
-            if (!Data.TryGetValue(entity.LogicalName, out entityDict))
+            if (!Data.ContainsKey(entity.LogicalName))
             {
-                return null;
+                return null; // no records of this table, so nothing to collide with
             }
 
             foreach (var key in metadata.Keys)
@@ -177,13 +190,18 @@ namespace DataverseFakes
                 // Note: We also require existing records to have non-null values for all key attributes.
                 // Records with null key attributes are not considered for duplicate checking,
                 // matching Dataverse behavior where null effectively opts out of the key constraint.
-                var duplicate = entityDict.Values
-                    .Where(existing => excludeId == null || existing.Id != excludeId.Value)
-                    .FirstOrDefault(existing =>
-                        keyValues.All(kv =>
-                            existing.Attributes.ContainsKey(kv.Attribute) &&
-                            existing[kv.Attribute] != null &&
-                            CompareKeyValues(existing[kv.Attribute], kv.Value)));
+                // A constraint check: a record another transaction is still writing may or may not end up
+                // holding these key values, so wait for it before deciding.
+                var duplicate = ConstraintRead(
+                    entity.LogicalName,
+                    () => RowsOf(entity.LogicalName)
+                        .Where(existing => excludeId == null || existing.Id != excludeId.Value)
+                        .FirstOrDefault(existing =>
+                            keyValues.All(kv =>
+                                existing.Attributes.ContainsKey(kv.Attribute) &&
+                                existing[kv.Attribute] != null &&
+                                CompareKeyValues(existing[kv.Attribute], kv.Value))),
+                    match => match == null ? Enumerable.Empty<Guid>() : new[] { match.Id });
 
                 if (duplicate != null)
                 {
@@ -306,6 +324,21 @@ namespace DataverseFakes
         /// </remarks>
         protected void UpdateEntity(Entity e)
         {
+            RunInTransaction(() =>
+            {
+                var pending = BeginUpdate(e);
+                pending.Store();
+                pending.Post();
+            });
+        }
+
+        /// <summary>
+        /// Starts an update: validates it, locks the row when transactions are simulated and runs the
+        /// pre-operation pipeline stages. The returned write performs the main operation and the
+        /// post-operation stages.
+        /// </summary>
+        internal PendingWrite BeginUpdate(Entity e)
+        {
             if (e == null)
             {
                 throw new InvalidOperationException("The entity must not be null");
@@ -314,99 +347,130 @@ namespace DataverseFakes
             var reference = e.ToEntityReferenceWithKeyAttributes();
             e.Id = GetRecordUniqueId(reference);
 
+            LockRowForWrite(e.LogicalName, e.Id);
+
             // Update specific validations: The entity record must exist in the context
             ConcurrentDictionary<Guid, Entity> entityDict;
             Entity cachedEntity;
-            if (Data.TryGetValue(e.LogicalName, out entityDict) &&
-                entityDict.TryGetValue(e.Id, out cachedEntity))
-            {
-                // Capture pre-image BEFORE any modifications (clone the cached entity with all fields)
-                Entity preImage = null;
-                if (this.UsePipelineSimulation)
-                {
-                    preImage = cachedEntity.Clone(cachedEntity.GetType());
-                }
-
-                if (this.UsePipelineSimulation)
-                {
-                    // For pre-operation stages, we have the preImage but no postImage yet
-                    ExecutePipelineStage("Update", ProcessingStepStage.Prevalidation, ProcessingStepMode.Synchronous, e, preImage, null);
-                    ExecutePipelineStage("Update", ProcessingStepStage.Preoperation, ProcessingStepMode.Synchronous, e, preImage, null);
-                }
-
-                // Validate hierarchy cycle BEFORE writing the record.
-                ValidateNoHierarchyCycle(e);
-
-                // Add as many attributes to the entity as the ones received (this will keep existing ones)
-
-                // Check alternate key uniqueness constraints for the merged entity
-#if !FAKE_XRM_EASY && !FAKE_XRM_EASY_2013 && !FAKE_XRM_EASY_2015
-                var mergedForKeyCheck = cachedEntity.Clone(cachedEntity.GetType());
-                foreach (var attr in e.Attributes)
-                {
-                    if (attr.Value != null)
-                    {
-                        mergedForKeyCheck[attr.Key] = attr.Value;
-                    }
-                }
-
-                var violatedKey = FindViolatedAlternateKey(mergedForKeyCheck, e.Id);
-                if (violatedKey != null)
-                {
-                    var keyDescription = string.Join(", ", violatedKey.KeyAttributes);
-                    throw new FaultException<OrganizationServiceFault>(
-                        new OrganizationServiceFault(),
-                        $"A record that has the attribute values {keyDescription} already exists. The duplicate values are in the following attributes: {keyDescription}.");
-                }
-#endif
-
-                foreach (var sAttributeName in e.Attributes.Keys.ToList())
-                {
-                    var attribute = e[sAttributeName];
-                    if (attribute == null)
-                    {
-                        cachedEntity.Attributes.Remove(sAttributeName);
-                    }
-                    else if (attribute is DateTime)
-                    {
-                        var dateValue = (DateTime)e[sAttributeName];
-                        ValidateDateTime(dateValue, sAttributeName);
-                        cachedEntity[sAttributeName] = ConvertToUtc(dateValue);
-                    }
-                    else
-                    {
-                        if (attribute is EntityReference && ValidateReferences)
-                        {
-                            var target = (EntityReference)e[sAttributeName];
-                            attribute = ResolveEntityReference(target);
-                        }
-                        cachedEntity[sAttributeName] = attribute;
-                    }
-                }
-
-                // Update ModifiedOn
-                cachedEntity["modifiedon"] = DateTime.UtcNow;
-                cachedEntity["modifiedby"] = CallerId;
-
-                // Increment versionnumber for optimistic concurrency
-                cachedEntity["versionnumber"] = GetNextVersionNumber();
-
-                if (this.UsePipelineSimulation)
-                {
-                    // Capture post-image AFTER the update (clone the updated cached entity with all fields)
-                    Entity postImage = cachedEntity.Clone(cachedEntity.GetType());
-
-                    ExecutePipelineStage("Update", ProcessingStepStage.Postoperation, ProcessingStepMode.Synchronous, e, preImage, postImage);
-
-                    var clone = e.Clone(e.GetType());
-                    ExecutePipelineStage("Update", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, clone, preImage, postImage);
-                }
-            }
-            else
+            if (!Data.TryGetValue(e.LogicalName, out entityDict) ||
+                !entityDict.TryGetValue(e.Id, out cachedEntity))
             {
                 // The entity record was not found, return a CRM-ish update error message
                 throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), $"{e.LogicalName} with Id {e.Id} Does Not Exist");
             }
+
+            // Capture pre-image BEFORE any modifications (clone the cached entity with all fields)
+            Entity preImage = null;
+            Entity postImage = null;
+            if (this.UsePipelineSimulation)
+            {
+                preImage = cachedEntity.Clone(cachedEntity.GetType());
+
+                // For pre-operation stages, we have the preImage but no postImage yet
+                ExecutePipelineStage("Update", ProcessingStepStage.Prevalidation, ProcessingStepMode.Synchronous, e, preImage, null);
+                ExecutePipelineStage("Update", ProcessingStepStage.Preoperation, ProcessingStepMode.Synchronous, e, preImage, null);
+            }
+
+            Action store = () =>
+            {
+                var replaceStored = false;
+                Action build = () =>
+                {
+                    // With transactions simulated the stored record is replaced, never edited in place, so
+                    // concurrent readers always see a complete version of it.
+                    Entity current = null;
+                    replaceStored = this.UseTransactionSimulation && entityDict.TryGetValue(e.Id, out current);
+                    if (replaceStored)
+                    {
+                        cachedEntity = current.Clone(current.GetType());
+                    }
+
+                    // Validate hierarchy cycle BEFORE writing the record.
+                    ValidateNoHierarchyCycle(e);
+
+                    // Add as many attributes to the entity as the ones received (this will keep existing ones)
+
+                    // Check alternate key uniqueness constraints for the merged entity
+    #if !FAKE_XRM_EASY && !FAKE_XRM_EASY_2013 && !FAKE_XRM_EASY_2015
+                    var mergedForKeyCheck = cachedEntity.Clone(cachedEntity.GetType());
+                    foreach (var attr in e.Attributes)
+                    {
+                        if (attr.Value != null)
+                        {
+                            mergedForKeyCheck[attr.Key] = attr.Value;
+                        }
+                    }
+
+                    var violatedKey = FindViolatedAlternateKey(mergedForKeyCheck, e.Id);
+                    if (violatedKey != null)
+                    {
+                        var keyDescription = string.Join(", ", violatedKey.KeyAttributes);
+                        throw new FaultException<OrganizationServiceFault>(
+                            new OrganizationServiceFault { ErrorCode = (int)ErrorCodes.DuplicateRecordEntityKey },
+                            $"A record that has the attribute values {keyDescription} already exists. The duplicate values are in the following attributes: {keyDescription}.");
+                    }
+    #endif
+
+                    foreach (var sAttributeName in e.Attributes.Keys.ToList())
+                    {
+                        var attribute = e[sAttributeName];
+                        if (attribute == null)
+                        {
+                            cachedEntity.Attributes.Remove(sAttributeName);
+                        }
+                        else if (attribute is DateTime)
+                        {
+                            var dateValue = (DateTime)e[sAttributeName];
+                            ValidateDateTime(dateValue, sAttributeName);
+                            cachedEntity[sAttributeName] = ConvertToUtc(dateValue);
+                        }
+                        else
+                        {
+                            if (attribute is EntityReference && ValidateReferences)
+                            {
+                                var target = (EntityReference)e[sAttributeName];
+                                attribute = ResolveEntityReference(target);
+                            }
+                            cachedEntity[sAttributeName] = attribute;
+                        }
+                    }
+
+                    // Update ModifiedOn
+                    cachedEntity["modifiedon"] = DateTime.UtcNow;
+                    cachedEntity["modifiedby"] = CallerId;
+                };
+
+                // The checks above and the replacement below happen as one step when transactions are simulated.
+                StoreAtomically(build, () =>
+                {
+                    // Increment versionnumber for optimistic concurrency (here, so a repeated build uses none)
+                    cachedEntity["versionnumber"] = GetNextVersionNumber();
+
+                    if (replaceStored)
+                    {
+                        entityDict[e.Id] = cachedEntity;
+                    }
+                });
+
+                if (this.UsePipelineSimulation)
+                {
+                    // Capture post-image AFTER the update (clone the updated cached entity with all fields)
+                    postImage = cachedEntity.Clone(cachedEntity.GetType());
+                }
+            };
+
+            Action post = () =>
+            {
+                if (this.UsePipelineSimulation)
+                {
+                    ExecutePipelineStage("Update", ProcessingStepStage.Postoperation, ProcessingStepMode.Synchronous, e, preImage, postImage);
+
+                    var clone = e.Clone(e.GetType());
+                    RunAfterCommit(() => ExecutePipelineStage("Update", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, clone, preImage, postImage));
+                }
+            };
+
+            return new PendingWrite { Id = e.Id, Store = store, Post = post };
         }
 
         /// <summary>
@@ -421,8 +485,7 @@ namespace DataverseFakes
         /// </exception>
         protected EntityReference ResolveEntityReference(EntityReference er)
         {
-            ConcurrentDictionary<Guid, Entity> entityDict;
-            if (!Data.TryGetValue(er.LogicalName, out entityDict) || !entityDict.ContainsKey(er.Id))
+            if (ConstraintRow(er.LogicalName, er.Id) == null)
             {
                 if (er.Id == Guid.Empty && er.HasKeyAttributes())
                 {
@@ -448,7 +511,8 @@ namespace DataverseFakes
         /// </remarks>
         protected EntityReference ResolveEntityReferenceByAlternateKeys(EntityReference er)
         {
-            var resolvedId = GetRecordUniqueId(er);
+            // Reference validation is a constraint check, by key as by id.
+            var resolvedId = GetRecordUniqueId(er, true, true);
 
             return new EntityReference()
             {
@@ -510,6 +574,11 @@ namespace DataverseFakes
         /// </remarks>
         protected void DeleteEntity(EntityReference er)
         {
+            RunInTransaction(() => DeleteEntityCore(er));
+        }
+
+        private void DeleteEntityCore(EntityReference er)
+        {
             // Don't fail with invalid operation exception, if no record of this entity exists, but entity is known
             if (!this.Data.ContainsKey(er.LogicalName))
             {
@@ -523,6 +592,8 @@ namespace DataverseFakes
                     throw new InvalidOperationException($"The entity logical name {er.LogicalName} is not valid.");
                 }
             }
+
+            LockRowForWrite(er.LogicalName, er.Id);
 
             // Entity logical name exists, so check if the requested entity exists
             ConcurrentDictionary<Guid, Entity> entityDict;
@@ -560,7 +631,7 @@ namespace DataverseFakes
                     {
                         // Post-operation still has preImage, but no postImage (entity is deleted)
                         ExecutePipelineStage("Delete", ProcessingStepStage.Postoperation, ProcessingStepMode.Synchronous, er, preImage, null);
-                        ExecutePipelineStage("Delete", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, er, preImage, null);
+                        RunAfterCommit(() => ExecutePipelineStage("Delete", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, er, preImage, null));
                     }
                 }
                 finally
@@ -613,6 +684,12 @@ namespace DataverseFakes
             // This allows mixing early-bound and late-bound entities when ProxyTypesAssembly is set
             // Fix for GitHub issue #462
             if (Data.ContainsKey(sEntityName))
+            {
+                return;
+            }
+
+            // A table described by injected metadata exists even when no proxy class was generated for it
+            if (EntityMetadata.ContainsKey(sEntityName))
             {
                 return;
             }
@@ -723,6 +800,31 @@ namespace DataverseFakes
         /// </remarks>
         protected internal Guid CreateEntity(Entity e)
         {
+            return RunInTransaction(() =>
+            {
+                var pending = BeginCreate(e);
+                pending.Store();
+                pending.Post();
+                return pending.Id;
+            });
+        }
+
+        /// <summary>
+        /// Starts a create: validates it, locks the new row when transactions are simulated, adds the
+        /// default attributes and runs the pre-operation pipeline stages. The returned write stores the
+        /// record and runs the post-operation stages.
+        /// </summary>
+        internal PendingWrite BeginCreate(Entity e)
+        {
+            return BeginCreate(e, null);
+        }
+
+        /// <summary>
+        /// Starts a create as <see cref="BeginCreate(Entity)"/>, with <paramref name="extraValidation"/> run in the
+        /// same step as the write when transactions are simulated (see <see cref="StoreAtomically"/>).
+        /// </summary>
+        internal PendingWrite BeginCreate(Entity e, Action extraValidation)
+        {
             if (e == null)
             {
                 throw new InvalidOperationException("The entity must not be null");
@@ -744,6 +846,8 @@ namespace DataverseFakes
 
             ValidateEntity(clone);
 
+            LockRowForWrite(clone.LogicalName, clone.Id);
+
             // Create specific validations - thread-safe check
             ConcurrentDictionary<Guid, Entity> existingEntityDict;
             if (clone.Id != Guid.Empty && Data.TryGetValue(clone.LogicalName, out existingEntityDict) &&
@@ -759,7 +863,7 @@ namespace DataverseFakes
             {
                 var keyDescription = string.Join(", ", violatedKey.KeyAttributes);
                 throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
+                    new OrganizationServiceFault { ErrorCode = (int)ErrorCodes.DuplicateRecordEntityKey },
                     $"A record that has the attribute values {keyDescription} already exists. The duplicate values are in the following attributes: {keyDescription}.");
             }
 #endif
@@ -796,40 +900,81 @@ namespace DataverseFakes
             // Validate hierarchy cycle BEFORE writing the record.
             ValidateNoHierarchyCycle(clone);
 
-            AddEntityWithDefaults(clone, false, this.UsePipelineSimulation);
-
-            if (e.RelatedEntities.Count > 0)
+            var usePluginPipeline = this.UsePipelineSimulation;
+            AddEntityDefaultAttributes(clone);
+            if (usePluginPipeline)
             {
-                foreach (var relationshipSet in e.RelatedEntities)
-                {
-                    var relationship = relationshipSet.Key;
-
-                    var entityReferenceCollection = new EntityReferenceCollection();
-
-                    foreach (var relatedEntity in relationshipSet.Value.Entities)
-                    {
-                        var relatedId = CreateEntity(relatedEntity);
-                        entityReferenceCollection.Add(new EntityReference(relatedEntity.LogicalName, relatedId));
-                    }
-
-                    if (FakeMessageExecutors.ContainsKey(typeof(AssociateRequest)))
-                    {
-                        var request = new AssociateRequest
-                        {
-                            Target = clone.ToEntityReference(),
-                            Relationship = relationship,
-                            RelatedEntities = entityReferenceCollection
-                        };
-                        FakeMessageExecutors[typeof(AssociateRequest)].Execute(request, this);
-                    }
-                    else
-                    {
-                        throw PullRequestException.NotImplementedOrganizationRequest(typeof(AssociateRequest));
-                    }
-                }
+                ExecuteCreatePreStages(clone);
             }
 
-            return clone.Id;
+            Action post = () =>
+            {
+                if (usePluginPipeline)
+                {
+                    // With transactions simulated, post-operation plugins get their own copy of the record, so a
+                    // plugin editing its Target does not change the stored row under concurrent readers.
+                    ExecuteCreatePostStages(this.UseTransactionSimulation ? clone.Clone(clone.GetType()) : clone);
+                }
+
+                if (e.RelatedEntities.Count > 0)
+                {
+                    foreach (var relationshipSet in e.RelatedEntities)
+                    {
+                        var relationship = relationshipSet.Key;
+
+                        var entityReferenceCollection = new EntityReferenceCollection();
+
+                        foreach (var relatedEntity in relationshipSet.Value.Entities)
+                        {
+                            var relatedId = CreateEntity(relatedEntity);
+                            entityReferenceCollection.Add(new EntityReference(relatedEntity.LogicalName, relatedId));
+                        }
+
+                        if (FakeMessageExecutors.ContainsKey(typeof(AssociateRequest)))
+                        {
+                            var request = new AssociateRequest
+                            {
+                                Target = clone.ToEntityReference(),
+                                Relationship = relationship,
+                                RelatedEntities = entityReferenceCollection
+                            };
+                            FakeMessageExecutors[typeof(AssociateRequest)].Execute(request, this);
+                        }
+                        else
+                        {
+                            throw PullRequestException.NotImplementedOrganizationRequest(typeof(AssociateRequest));
+                        }
+                    }
+                }
+            };
+
+            Action store = () => AddEntity(clone, true, () =>
+            {
+                extraValidation?.Invoke();
+
+                if (this.UseTransactionSimulation)
+                {
+                    // Checked again in the same step as the write: in a bulk request every record is validated
+                    // before any is stored, and another transaction may have written the same key meanwhile.
+                    ConcurrentDictionary<Guid, Entity> stored;
+                    if (Data.TryGetValue(clone.LogicalName, out stored) && stored.ContainsKey(clone.Id))
+                    {
+                        throw new InvalidOperationException($"There is already a record of entity {clone.LogicalName} with id {clone.Id}, can't create with this Id.");
+                    }
+#if !FAKE_XRM_EASY && !FAKE_XRM_EASY_2013 && !FAKE_XRM_EASY_2015
+                    var storeViolatedKey = FindViolatedAlternateKey(clone);
+                    if (storeViolatedKey != null)
+                    {
+                        var storeKeyDescription = string.Join(", ", storeViolatedKey.KeyAttributes);
+                        throw new FaultException<OrganizationServiceFault>(
+                            new OrganizationServiceFault { ErrorCode = (int)ErrorCodes.DuplicateRecordEntityKey },
+                            $"A record that has the attribute values {storeKeyDescription} already exists. The duplicate values are in the following attributes: {storeKeyDescription}.");
+                    }
+#endif
+                }
+            });
+
+            return new PendingWrite { Id = clone.Id, Store = store, Post = post };
         }
 
         /// <summary>
@@ -867,10 +1012,7 @@ namespace DataverseFakes
 
             if (usePluginPipeline)
             {
-                // For Create pre-operation stages, there's no preImage (entity doesn't exist yet)
-                // and no postImage yet (entity not created yet)
-                ExecutePipelineStage("Create", ProcessingStepStage.Prevalidation, ProcessingStepMode.Synchronous, e, null, null);
-                ExecutePipelineStage("Create", ProcessingStepStage.Preoperation, ProcessingStepMode.Synchronous, e, null, null);
+                ExecuteCreatePreStages(e);
             }
 
             // Store
@@ -878,20 +1020,33 @@ namespace DataverseFakes
 
             if (usePluginPipeline)
             {
-                // For Create post-operation, capture the postImage (entity state after creation)
-                // No preImage for Create (entity didn't exist before)
-                Entity postImage = null;
-                ConcurrentDictionary<Guid, Entity> entityDict;
-                Entity storedEntity;
-                if (Data.TryGetValue(e.LogicalName, out entityDict) &&
-                    entityDict.TryGetValue(e.Id, out storedEntity))
-                {
-                    postImage = storedEntity.Clone(storedEntity.GetType());
-                }
-
-                ExecutePipelineStage("Create", ProcessingStepStage.Postoperation, ProcessingStepMode.Synchronous, e, null, postImage);
-                ExecutePipelineStage("Create", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, e, null, postImage);
+                ExecuteCreatePostStages(e);
             }
+        }
+
+        private void ExecuteCreatePreStages(Entity e)
+        {
+            // For Create pre-operation stages, there's no preImage (entity doesn't exist yet)
+            // and no postImage yet (entity not created yet)
+            ExecutePipelineStage("Create", ProcessingStepStage.Prevalidation, ProcessingStepMode.Synchronous, e, null, null);
+            ExecutePipelineStage("Create", ProcessingStepStage.Preoperation, ProcessingStepMode.Synchronous, e, null, null);
+        }
+
+        private void ExecuteCreatePostStages(Entity e)
+        {
+            // For Create post-operation, capture the postImage (entity state after creation)
+            // No preImage for Create (entity didn't exist before)
+            Entity postImage = null;
+            ConcurrentDictionary<Guid, Entity> entityDict;
+            Entity storedEntity;
+            if (Data.TryGetValue(e.LogicalName, out entityDict) &&
+                entityDict.TryGetValue(e.Id, out storedEntity))
+            {
+                postImage = storedEntity.Clone(storedEntity.GetType());
+            }
+
+            ExecutePipelineStage("Create", ProcessingStepStage.Postoperation, ProcessingStepMode.Synchronous, e, null, postImage);
+            RunAfterCommit(() => ExecutePipelineStage("Create", ProcessingStepStage.Postoperation, ProcessingStepMode.Asynchronous, e, null, postImage));
         }
 
         /// <summary>
@@ -925,6 +1080,15 @@ namespace DataverseFakes
         /// </remarks>
         protected internal void AddEntity(Entity e, bool validateEntityType = true)
         {
+            AddEntity(e, validateEntityType, null);
+        }
+
+        /// <summary>
+        /// Adds an entity to the store, running <paramref name="extraValidation"/> in the same step as the
+        /// write when transactions are simulated (see <see cref="StoreAtomically"/>).
+        /// </summary>
+        internal void AddEntity(Entity e, bool validateEntityType, Action extraValidation)
+        {
             //Automatically detect proxy types assembly if an early bound type was used.
             if (ProxyTypesAssembly == null &&
                 e.GetType().IsSubclassOf(typeof(Entity)))
@@ -934,25 +1098,47 @@ namespace DataverseFakes
 
             ValidateEntity(e); //Entity must have a logical name and an Id
 
-            foreach (var sAttributeName in e.Attributes.Keys.ToList())
-            {
-                var attribute = e[sAttributeName];
-                if (attribute is DateTime)
-                {
-                    var dateValue = (DateTime)e[sAttributeName];
-                    ValidateDateTime(dateValue, sAttributeName);
-                    e[sAttributeName] = ConvertToUtc(dateValue);
-                }
-                if (attribute is EntityReference && ValidateReferences)
-                {
-                    var target = (EntityReference)e[sAttributeName];
-                    e[sAttributeName] = ResolveEntityReference(target);
-                }
-            }
+            // Reflection is slow, so it runs before the store step (which may hold the lock table's monitor).
+            var hasProxyClass = !validateEntityType || ProxyTypesAssembly == null || FindReflectedType(e.LogicalName) != null;
 
-            //Add the entity collection - thread-safe using ConcurrentDictionary
-            var entityDict = Data.GetOrAdd(e.LogicalName, _ => new ConcurrentDictionary<Guid, Entity>());
-            entityDict[e.Id] = e;
+            StoreAtomically(() =>
+            {
+                extraValidation?.Invoke();
+
+                foreach (var sAttributeName in e.Attributes.Keys.ToList())
+                {
+                    var attribute = e[sAttributeName];
+                    if (attribute is DateTime)
+                    {
+                        var dateValue = (DateTime)e[sAttributeName];
+                        ValidateDateTime(dateValue, sAttributeName);
+                        e[sAttributeName] = ConvertToUtc(dateValue);
+                    }
+                    if (attribute is EntityReference && ValidateReferences)
+                    {
+                        var target = (EntityReference)e[sAttributeName];
+                        e[sAttributeName] = ResolveEntityReference(target);
+                    }
+                }
+
+                // With proxy types enabled, a table without a proxy class is still accepted as late-bound when it
+                // is known some other way: from initialized metadata or because it already holds records.
+                // A name known nowhere is rejected, as Dataverse rejects a table that does not exist.
+                if (validateEntityType && !hasProxyClass
+                    && !EntityMetadata.ContainsKey(e.LogicalName) && !Data.ContainsKey(e.LogicalName))
+                {
+                    throw new Exception(
+                        $"Couldnt find reflected type for {e.LogicalName}. Proxy types are enabled and no proxy class, " +
+                        "initialized metadata or existing record makes this table known. Call InitializeMetadata for it to use it late-bound.");
+                }
+
+                LockRowForWrite(e.LogicalName, e.Id);
+            }, () =>
+            {
+                //Add the entity collection - thread-safe using ConcurrentDictionary
+                var entityDict = Data.GetOrAdd(e.LogicalName, _ => new ConcurrentDictionary<Guid, Entity>());
+                entityDict[e.Id] = e;
+            });
 
             //Update metadata for that entity - thread-safe using ConcurrentDictionary
             var attributeDict = AttributeMetadataNames.GetOrAdd(e.LogicalName, _ => new ConcurrentDictionary<string, string>());
@@ -970,17 +1156,11 @@ namespace DataverseFakes
                         attributeDict.TryAdd(p.Name, p.Name);
                     }
                 }
-                else if (validateEntityType)
-                {
-                    // When validateEntityType is true (e.g., service.Create()), throw for unknown entity types
-                    // This matches real CRM behavior where unknown entities are rejected
-                    throw new Exception(string.Format("Couldnt find reflected type for {0}", e.LogicalName));
-                }
                 else
                 {
-                    // When validateEntityType is false (e.g., Initialize()), allow late-bound entities
-                    // alongside early-bound entities by inferring metadata from the entity's attributes.
-                    // Fix for GitHub issue #462.
+                    // No proxy class for this table: treat it as late-bound, as Dataverse lets early-bound
+                    // and late-bound tables mix freely, and infer metadata from the entity's attributes.
+                    // (GitHub issue #462.)
                     foreach (var attKey in e.Attributes.Keys)
                     {
                         attributeDict.TryAdd(attKey, attKey);

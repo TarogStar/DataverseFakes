@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.ServiceModel;
+using DataverseFakes.Transactions;
 
 namespace DataverseFakes.FakeMessageExecutors
 {
@@ -65,7 +66,38 @@ namespace DataverseFakes.FakeMessageExecutors
             // UpsertMultiple is transactional - all succeed or all fail
             try
             {
-                foreach (var entity in targets.Entities)
+                if (ctx.UseTransactionSimulation)
+                {
+                    // As in Dataverse, every record's pre-operation steps run before any record is written.
+                    ctx.RunInTransaction(() =>
+                    {
+                        var pending = new List<PendingWrite>();
+                        foreach (var entity in targets.Entities)
+                        {
+                            if (entity == null)
+                            {
+                                throw new FaultException<OrganizationServiceFault>(
+                                    new OrganizationServiceFault(),
+                                    "UpsertMultipleRequest 'Targets' collection cannot contain null entities.");
+                            }
+
+                            // An ordinary read: committed records only, no waiting (see UpsertRequestExecutor).
+                            var exists = entity.Id != Guid.Empty && ctx.SnapshotRow(entity.LogicalName, entity.Id) != null;
+
+                            var write = exists ? ctx.BeginUpdate(entity) : ctx.BeginCreate(entity);
+                            pending.Add(write);
+
+                            var upsertResult = new UpsertResponse();
+                            upsertResult.Results.Add("RecordCreated", !exists);
+                            upsertResult.Results.Add("Target", new EntityReference(entity.LogicalName, write.Id));
+                            results.Add(upsertResult);
+                        }
+
+                        pending.ForEach(p => p.Store());
+                        pending.ForEach(p => p.Post());
+                    });
+                }
+                else foreach (var entity in targets.Entities)
                 {
                     if (entity == null)
                     {
@@ -113,8 +145,7 @@ namespace DataverseFakes.FakeMessageExecutors
             }
             catch (Exception ex)
             {
-                // In a real transactional scenario, this would rollback
-                // For now, we'll just throw the exception
+                // The writes are rolled back only when XrmFakedContext.UseTransactionSimulation is on.
                 throw new FaultException<OrganizationServiceFault>(
                     new OrganizationServiceFault { Message = $"UpsertMultiple operation failed: {ex.Message}" },
                     ex.Message);

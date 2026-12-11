@@ -18,12 +18,24 @@ namespace DataverseFakes
         /// <summary>
         /// Gets the ordered list of every plugin execution that occurred in this context.
         /// </summary>
-        public IReadOnlyList<PluginExecutionRecord> PluginExecutions => _pluginExecutions.AsReadOnly();
+        public IReadOnlyList<PluginExecutionRecord> PluginExecutions
+        {
+            get
+            {
+                lock (_pluginExecutions)
+                {
+                    return _pluginExecutions.ToArray();
+                }
+            }
+        }
 
         /// <summary>Clears all recorded plugin executions. Useful between test actions in the same context.</summary>
         public void ClearPluginExecutions()
         {
-            _pluginExecutions.Clear();
+            lock (_pluginExecutions)
+            {
+                _pluginExecutions.Clear();
+            }
         }
 
         /// <summary>
@@ -32,16 +44,17 @@ namespace DataverseFakes
         /// </summary>
         public string GetPluginStepTrace()
         {
-            if (_pluginExecutions.Count == 0)
+            var executions = PluginExecutions;
+            if (executions.Count == 0)
             {
                 return "(no plugin executions recorded)";
             }
 
             var sb = new StringBuilder();
-            sb.AppendLine($"Plugin execution trace ({_pluginExecutions.Count} execution(s)):");
-            for (int i = 0; i < _pluginExecutions.Count; i++)
+            sb.AppendLine($"Plugin execution trace ({executions.Count} execution(s)):");
+            for (int i = 0; i < executions.Count; i++)
             {
-                sb.AppendLine($"  [{i + 1}] {_pluginExecutions[i]}");
+                sb.AppendLine($"  [{i + 1}] {executions[i]}");
             }
             return sb.ToString().TrimEnd();
         }
@@ -89,7 +102,10 @@ namespace DataverseFakes
                 primaryEntityId: entityId,
                 stepId: stepId);
 
-            _pluginExecutions.Add(record);
+            lock (_pluginExecutions)
+            {
+                _pluginExecutions.Add(record);
+            }
         }
     }
 }
