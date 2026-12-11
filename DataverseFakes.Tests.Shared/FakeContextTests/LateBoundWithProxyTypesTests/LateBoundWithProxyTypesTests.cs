@@ -19,7 +19,7 @@ namespace DataverseFakes.Tests.FakeContextTests.LateBoundWithProxyTypesTests
         {
             var context = new XrmFakedContext();
             context.EnableProxyTypes(Assembly.GetExecutingAssembly());
-            context.InitializeMetadata(new EntityMetadata { LogicalName = "pwt_client" });
+            context.InitializeMetadata(new EntityMetadata { LogicalName = "new_widget" });
             return context;
         }
 
@@ -28,19 +28,19 @@ namespace DataverseFakes.Tests.FakeContextTests.LateBoundWithProxyTypesTests
         {
             var service = NewContext().GetOrganizationService();
 
-            var id = service.Create(new Entity("pwt_client") { ["pwt_name"] = "Contoso" });
+            var id = service.Create(new Entity("new_widget") { ["new_name"] = "Contoso" });
 
-            Assert.Equal("Contoso", service.Retrieve("pwt_client", id, new ColumnSet(true)).GetAttributeValue<string>("pwt_name"));
+            Assert.Equal("Contoso", service.Retrieve("new_widget", id, new ColumnSet(true)).GetAttributeValue<string>("new_name"));
 
-            var query = new QueryExpression("pwt_client") { ColumnSet = new ColumnSet("pwt_name") };
-            query.Criteria.AddCondition("pwt_name", ConditionOperator.Equal, "Contoso");
+            var query = new QueryExpression("new_widget") { ColumnSet = new ColumnSet("new_name") };
+            query.Criteria.AddCondition("new_name", ConditionOperator.Equal, "Contoso");
             Assert.Equal(id, service.RetrieveMultiple(query).Entities.Single().Id);
 
-            service.Update(new Entity("pwt_client", id) { ["pwt_name"] = "Fabrikam" });
-            Assert.Equal("Fabrikam", service.Retrieve("pwt_client", id, new ColumnSet(true)).GetAttributeValue<string>("pwt_name"));
+            service.Update(new Entity("new_widget", id) { ["new_name"] = "Fabrikam" });
+            Assert.Equal("Fabrikam", service.Retrieve("new_widget", id, new ColumnSet(true)).GetAttributeValue<string>("new_name"));
 
-            service.Delete("pwt_client", id);
-            Assert.Empty(service.RetrieveMultiple(new QueryExpression("pwt_client")).Entities);
+            service.Delete("new_widget", id);
+            Assert.Empty(service.RetrieveMultiple(new QueryExpression("new_widget")).Entities);
         }
 
         [Fact]
@@ -49,17 +49,17 @@ namespace DataverseFakes.Tests.FakeContextTests.LateBoundWithProxyTypesTests
             var context = NewContext();
             var service = context.GetOrganizationService();
 
-            var clientId = service.Create(new Entity("pwt_client") { ["pwt_name"] = "Contoso" });
+            var clientId = service.Create(new Entity("new_widget") { ["new_name"] = "Contoso" });
             var accountId = service.Create(new Account { Name = "Early" });
 
             Assert.Equal("Early", context.CreateQuery<Account>().Single(a => a.Id == accountId).Name);
-            Assert.Equal(clientId, context.CreateQuery("pwt_client").Single().Id);
+            Assert.Equal(clientId, context.CreateQuery("new_widget").Single().Id);
         }
 
         [Fact]
         public void A_table_known_only_from_metadata_can_be_queried_before_it_has_records()
         {
-            var result = NewContext().GetOrganizationService().RetrieveMultiple(new QueryExpression("pwt_client"));
+            var result = NewContext().GetOrganizationService().RetrieveMultiple(new QueryExpression("new_widget"));
 
             Assert.Empty(result.Entities);
         }
@@ -69,9 +69,9 @@ namespace DataverseFakes.Tests.FakeContextTests.LateBoundWithProxyTypesTests
         {
             var service = NewContext().GetOrganizationService();
 
-            var ex = Assert.Throws<Exception>(() => service.Create(new Entity("pwt_typo")));
+            var ex = Assert.Throws<Exception>(() => service.Create(new Entity("new_typo")));
 
-            Assert.Contains("pwt_typo", ex.Message);
+            Assert.Contains("new_typo", ex.Message);
         }
     }
 }

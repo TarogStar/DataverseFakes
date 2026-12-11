@@ -507,7 +507,7 @@ namespace DataverseFakes
         /// <returns>A new <see cref="EntityReference"/> with the logical name and resolved ID populated.</returns>
         /// <remarks>
         /// This method is used when an entity reference is provided with alternate keys instead of a GUID.
-        /// It delegates to <see cref="GetRecordUniqueId"/> to perform the actual lookup.
+        /// It delegates to <see cref="GetRecordUniqueId(EntityReference, bool, bool)"/> to perform the actual lookup.
         /// </remarks>
         protected EntityReference ResolveEntityReferenceByAlternateKeys(EntityReference er)
         {

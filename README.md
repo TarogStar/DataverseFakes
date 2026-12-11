@@ -152,7 +152,7 @@ var context = new XrmFakedContext
 context.RegisterPluginStep<NumberingPlugin>("Create", ProcessingStepStage.Preoperation);
 var service = context.GetOrganizationService();
 
-Parallel.For(0, 8, i => service.Create(new Entity("pwt_child") { ["pwt_parentid"] = parentRef }));
+Parallel.For(0, 8, i => service.Create(new Entity("new_child") { ["new_parentid"] = parentRef }));
 ```
 
 > **Use it only in the tests that need it.** It adds locking work to every call, and a caller that is
