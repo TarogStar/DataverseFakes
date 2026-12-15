@@ -164,8 +164,13 @@ namespace DataverseFakes
             // IPluginExecutionContext3 properties
             A.CallTo(() => ((IPluginExecutionContext3)context).AuthenticatedUserId)
                 .ReturnsLazily(() => ctx.AuthenticatedUserId);
-            // Note: ParentContextProperties, IsTransactionIntegrationMessage, and image collections
-            // are on the concrete XrmFakedPluginExecutionContext class, not in the interface definitions
+
+            // IPluginExecutionContext4: the images per record (a step on CreateMultiple / UpdateMultiple gets its
+            // images only here; a step on Create / Update gets a one-entry collection as well).
+            A.CallTo(() => context.PreEntityImagesCollection).ReturnsLazily(() => ctx.PreEntityImagesCollection);
+            A.CallTo(() => context.PostEntityImagesCollection).ReturnsLazily(() => ctx.PostEntityImagesCollection);
+            // Note: ParentContextProperties and IsTransactionIntegrationMessage are on the concrete
+            // XrmFakedPluginExecutionContext class only.
 
             return context;
         }
@@ -194,8 +199,6 @@ namespace DataverseFakes
             A.CallTo(() => context.OwningExtension).ReturnsLazily(() => ctx.OwningExtension);
             A.CallTo(() => context.InitiatingUserId).ReturnsLazily(() => ctx.InitiatingUserId == Guid.Empty ? newUserId : ctx.InitiatingUserId);
             A.CallTo(() => context.UserId).ReturnsLazily(() => ctx.UserId == Guid.Empty ? newUserId : ctx.UserId);
-            A.CallTo(() => context.PrimaryEntityId).ReturnsLazily(() => ctx.PrimaryEntityId);
-            A.CallTo(() => context.PrimaryEntityName).ReturnsLazily(() => ctx.PrimaryEntityName);
             A.CallTo(() => context.SecondaryEntityName).ReturnsLazily(() => ctx.SecondaryEntityName);
             A.CallTo(() => context.SharedVariables).ReturnsLazily(() => ctx.SharedVariables);
             A.CallTo(() => context.BusinessUnitId).ReturnsLazily(() => ctx.BusinessUnitId);
@@ -204,24 +207,24 @@ namespace DataverseFakes
             A.CallTo(() => context.IsolationMode).ReturnsLazily(() => ctx.IsolationMode);
             A.CallTo(() => context.IsInTransaction).ReturnsLazily(() => ctx.IsInTransaction);
 
+            // Each primary-entity property a hand-built context leaves empty is taken from the Target (an Entity for
+            // Create, an EntityReference for Delete). The pipeline sets both itself: Associate and Disassociate steps
+            // get "none" and Guid.Empty even though they have a Target.
+            A.CallTo(() => context.PrimaryEntityId).ReturnsLazily(() =>
+                ctx.PrimaryEntitySetByPipeline || ctx.PrimaryEntityId != Guid.Empty ? ctx.PrimaryEntityId : TargetReference(ctx)?.Id ?? Guid.Empty);
+            A.CallTo(() => context.PrimaryEntityName).ReturnsLazily(() =>
+                ctx.PrimaryEntitySetByPipeline || !string.IsNullOrEmpty(ctx.PrimaryEntityName) ? ctx.PrimaryEntityName : TargetReference(ctx)?.LogicalName ?? ctx.PrimaryEntityName);
+        }
 
-            // Create message will pass an Entity as the target but this is not always true
-            // For instance, a Delete request will receive an EntityReference
-            if (ctx.InputParameters != null && ctx.InputParameters.ContainsKey("Target"))
+        private static EntityReference TargetReference(XrmFakedPluginExecutionContext ctx)
+        {
+            object target = null;
+            if (ctx.InputParameters == null || !ctx.InputParameters.TryGetValue("Target", out target))
             {
-                if (ctx.InputParameters["Target"] is Entity)
-                {
-                    var target = (Entity)ctx.InputParameters["Target"];
-                    A.CallTo(() => context.PrimaryEntityId).ReturnsLazily(() => target.Id);
-                    A.CallTo(() => context.PrimaryEntityName).ReturnsLazily(() => target.LogicalName);
-                }
-                else if (ctx.InputParameters["Target"] is EntityReference)
-                {
-                    var target = (EntityReference)ctx.InputParameters["Target"];
-                    A.CallTo(() => context.PrimaryEntityId).ReturnsLazily(() => target.Id);
-                    A.CallTo(() => context.PrimaryEntityName).ReturnsLazily(() => target.LogicalName);
-                }
+                return null;
             }
+            var entity = target as Entity;
+            return entity != null ? new EntityReference(entity.LogicalName, entity.Id) : target as EntityReference;
         }
 
         /// <summary>
@@ -281,8 +284,9 @@ namespace DataverseFakes
             A.CallTo(() => fakedPlugin.Execute(A<IServiceProvider>._))
                 .Invokes((IServiceProvider provider) =>
                 {
-                    var plugin = instance;
-                    plugin.Execute(fakedServiceProvider);
+                    // As in Dataverse, what the plugin does through the service runs one level deeper, with the
+                    // plugin's context as the ParentContext.
+                    WithFrame(FrameForPlugin(ctx), () => instance.Execute(fakedServiceProvider));
                 });
 
             if (ctx.IsInTransaction)

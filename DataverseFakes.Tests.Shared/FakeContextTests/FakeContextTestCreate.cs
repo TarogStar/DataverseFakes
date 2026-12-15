@@ -84,6 +84,7 @@ namespace DataverseFakes.Tests
             Assert.Equal(accId, createdId);
         }
 
+        /// <summary>As verified against a live Dataverse org: 0x80040237, "Cannot insert duplicate key.".</summary>
         [Fact]
         public void When_Creating_With_Already_Existing_Id_Exception_Should_Be_Thrown()
         {
@@ -98,7 +99,9 @@ namespace DataverseFakes.Tests
             };
             service.Create(account);
 
-            Assert.Throws<InvalidOperationException>(() => service.Create(account));
+            var fault = Assert.Throws<FaultException<OrganizationServiceFault>>(() => service.Create(account));
+            Assert.Equal((int)ErrorCodes.DuplicateRecord, fault.Detail.ErrorCode);
+            Assert.Equal("Cannot insert duplicate key.", fault.Message);
         }
 
         [Fact]

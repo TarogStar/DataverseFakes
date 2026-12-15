@@ -8,29 +8,19 @@ using System.ServiceModel;
 namespace DataverseFakes.FakeMessageExecutors
 {
     /// <summary>
-    /// Fake message executor that handles DisassociateRequest messages for removing relationships between CRM entities.
-    /// Removes Many-to-Many (N:N) relationship records by deleting the corresponding intersect entity records.
+    /// Executes DisassociateRequest: N:N deletes the intersect record, 1:N clears the lookup on each related record.
     /// </summary>
     public class DisassociateRequestExecutor : IFakeMessageExecutor
     {
-        /// <summary>
-        /// Determines whether this executor can handle the specified organization request.
-        /// </summary>
-        /// <param name="request">The organization request to evaluate.</param>
-        /// <returns>True if the request is a DisassociateRequest; otherwise, false.</returns>
+        /// <summary>Whether the request is a DisassociateRequest.</summary>
         public bool CanExecute(OrganizationRequest request)
         {
             return request is DisassociateRequest;
         }
 
-        /// <summary>
-        /// Executes the DisassociateRequest to remove an association between CRM entities.
-        /// Queries the intersect entity to find matching relationship records and deletes them.
-        /// </summary>
-        /// <param name="request">The DisassociateRequest containing the target entity, related entities, and relationship information.</param>
-        /// <param name="ctx">The XrmFakedContext providing the in-memory CRM context and organization service.</param>
-        /// <returns>A DisassociateResponse indicating successful completion of the disassociation.</returns>
-        /// <exception cref="Exception">Thrown when the request is not a DisassociateRequest, the relationship does not exist in the metadata cache, or the target is null.</exception>
+        /// <summary>Disassociates the related records from the target.</summary>
+        /// <exception cref="Exception">The relationship is not in the metadata cache, or the target is null.</exception>
+        /// <exception cref="FaultException{OrganizationServiceFault}">A record is in an elastic table.</exception>
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             var disassociateRequest = request as DisassociateRequest;
@@ -41,98 +31,55 @@ namespace DataverseFakes.FakeMessageExecutors
                 throw new Exception("Only disassociate request can be processed!");
             }
 
-            // Elastic tables do not support N:N relationships or relational operations.
-            var targetLogicalName = disassociateRequest.Target?.LogicalName;
-            if (targetLogicalName != null && ctx.IsElasticTable(targetLogicalName))
-            {
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
-                    $"DisassociateRequest is not supported for elastic table '{targetLogicalName}'. " +
-                    "Elastic tables do not support relationship operations.");
-            }
+            var relationShip = ExecutorHelpers.GetRelationship(ctx, "DisassociateRequest", disassociateRequest.Target,
+                disassociateRequest.RelatedEntities, disassociateRequest.Relationship, "Disassociation without target is invalid!");
 
-            if (disassociateRequest.RelatedEntities != null)
+            // The Disassociate steps run around the request.
+            var inputs = new ParameterCollection
             {
-                foreach (var related in disassociateRequest.RelatedEntities)
+                { "Target", disassociateRequest.Target },
+                { "Relationship", disassociateRequest.Relationship },
+                { "RelatedEntities", disassociateRequest.RelatedEntities },
+            };
+            ctx.RunMessageSteps("Disassociate", null, inputs, () =>
+            {
+                var level = ctx.NewMessageLevel("Disassociate", inputs);
+                foreach (var relatedEntity in disassociateRequest.RelatedEntities)
                 {
-                    if (related?.LogicalName != null && ctx.IsElasticTable(related.LogicalName))
+                    var targetId = ExecutorHelpers.ResolveId(ctx, disassociateRequest.Target);
+                    var relatedEntityId = ExecutorHelpers.ResolveId(ctx, relatedEntity);
+
+                    if (relationShip.RelationshipType == XrmFakedRelationship.enmFakeRelationshipType.OneToMany)
                     {
-                        throw new FaultException<OrganizationServiceFault>(
-                            new OrganizationServiceFault(),
-                            $"DisassociateRequest is not supported for elastic table '{related.LogicalName}'. " +
-                            "Elastic tables do not support relationship operations.");
+                        // 1:N: the child's lookup is cleared by an Update, one level deeper under the Disassociate context.
+                        // The child is the referencing record, whether the request names it as target or related record.
+                        var child = ExecutorHelpers.TargetIsChild(relationShip, disassociateRequest.Relationship, disassociateRequest.Target, relatedEntity)
+                            ? new Entity(disassociateRequest.Target.LogicalName) { Id = targetId }
+                            : new Entity(relatedEntity.LogicalName) { Id = relatedEntityId };
+                        child[relationShip.Entity2Attribute] = null;
+                        ctx.AsChildOf(level, () => service.Update(child), internalWork: false);
+                        continue;
+                    }
+
+                    var isFrom1to2 = ExecutorHelpers.IsFrom1To2(relationShip, disassociateRequest.Target, relatedEntity);
+                    var query = new QueryExpression(relationShip.IntersectEntity) { ColumnSet = new ColumnSet(true) };
+                    query.Criteria.AddCondition(isFrom1to2 ? relationShip.Entity1Attribute : relationShip.Entity2Attribute,
+                        ConditionOperator.Equal, targetId);
+                    query.Criteria.AddCondition(isFrom1to2 ? relationShip.Entity2Attribute : relationShip.Entity1Attribute,
+                        ConditionOperator.Equal, relatedEntityId);
+
+                    var results = service.RetrieveMultiple(query);
+                    if (results.Entities.Count == 1)
+                    {
+                        ctx.DeleteRecordWithoutPipeline(relationShip.IntersectEntity, results.Entities.First().Id);
                     }
                 }
-            }
-
-            var relationShipName = disassociateRequest.Relationship.SchemaName;
-            var relationShip = ctx.GetRelationship(relationShipName);
-
-            if (relationShip == null)
-            {
-                throw new Exception(string.Format("Relationship {0} does not exist in the metadata cache", relationShipName));
-            }
-
-            if (disassociateRequest.Target == null)
-            {
-                throw new Exception("Disassociation without target is invalid!");
-            }
-
-            foreach (var relatedEntity in disassociateRequest.RelatedEntities)
-            {
-                // Try to resolve alternate keys, fallback to .Id if not found
-                var targetId = disassociateRequest.Target.Id;
-                if (disassociateRequest.Target.KeyAttributes != null && disassociateRequest.Target.KeyAttributes.Count > 0)
-                {
-                    var resolvedId = ctx.GetRecordUniqueId(disassociateRequest.Target, validate: false);
-                    if (resolvedId != Guid.Empty)
-                    {
-                        targetId = resolvedId;
-                    }
-                }
-
-                var relatedEntityId = relatedEntity.Id;
-                if (relatedEntity.KeyAttributes != null && relatedEntity.KeyAttributes.Count > 0)
-                {
-                    var resolvedId = ctx.GetRecordUniqueId(relatedEntity, validate: false);
-                    if (resolvedId != Guid.Empty)
-                    {
-                        relatedEntityId = resolvedId;
-                    }
-                }
-
-                var isFrom1to2 = disassociateRequest.Target.LogicalName == relationShip.Entity1LogicalName
-                                      || relatedEntity.LogicalName != relationShip.Entity1LogicalName
-                                      || String.IsNullOrWhiteSpace(disassociateRequest.Target.LogicalName);
-                var fromAttribute = isFrom1to2 ? relationShip.Entity1Attribute : relationShip.Entity2Attribute;
-                var toAttribute = isFrom1to2 ? relationShip.Entity2Attribute : relationShip.Entity1Attribute;
-
-                var query = new QueryExpression(relationShip.IntersectEntity)
-                {
-                    ColumnSet = new ColumnSet(true),
-                    Criteria = new FilterExpression(LogicalOperator.And)
-                };
-
-                query.Criteria.AddCondition(new ConditionExpression(fromAttribute,
-                    ConditionOperator.Equal, targetId));
-                query.Criteria.AddCondition(new ConditionExpression(toAttribute,
-                    ConditionOperator.Equal, relatedEntityId));
-
-                var results = service.RetrieveMultiple(query);
-
-                if (results.Entities.Count == 1)
-                {
-                    service.Delete(relationShip.IntersectEntity, results.Entities.First().Id);
-                }
-            }
+            });
 
             return new DisassociateResponse();
         }
 
-        /// <summary>
-        /// Gets the type of organization request that this executor is responsible for handling.
-        /// </summary>
-        /// <returns>The Type of DisassociateRequest.</returns>
+        /// <summary>Returns typeof(DisassociateRequest).</summary>
         public Type GetResponsibleRequestType()
         {
             return typeof(DisassociateRequest);

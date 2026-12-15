@@ -176,42 +176,31 @@ namespace DataverseFakes.Tests.BulkOperationTests
 
         #region DeleteMultiple Tests
 
+        /// <summary>
+        /// As verified against a live Dataverse org: DeleteMultiple is supported on elastic tables only (see the
+        /// elastic table tests); on a standard table it fails and deletes nothing.
+        /// </summary>
         [Fact]
-        public void When_DeleteMultiple_With_Valid_References_Should_Delete_All_Records()
+        public void When_DeleteMultiple_On_A_Standard_Table_Should_Fail_And_Delete_Nothing()
         {
-            // Arrange
             var context = new XrmFakedContext();
             var service = context.GetOrganizationService();
-
-            // Create records
             var id1 = Guid.NewGuid();
             var id2 = Guid.NewGuid();
-            var id3 = Guid.NewGuid();
-
             context.Initialize(new[]
             {
                 new Entity("account") { Id = id1, ["name"] = "Account 1" },
-                new Entity("account") { Id = id2, ["name"] = "Account 2" },
-                new Entity("account") { Id = id3, ["name"] = "Account 3" }
+                new Entity("account") { Id = id2, ["name"] = "Account 2" }
             });
 
-            // Prepare deletes
-            var targets = new EntityReferenceCollection();
-            targets.Add(new EntityReference("account", id1));
-            targets.Add(new EntityReference("account", id2));
-            targets.Add(new EntityReference("account", id3));
+            var fault = Assert.Throws<System.ServiceModel.FaultException<OrganizationServiceFault>>(() => service.Execute(new DeleteMultipleRequest
+            {
+                Targets = new EntityReferenceCollection { new EntityReference("account", id1), new EntityReference("account", id2) }
+            }));
 
-            var request = new DeleteMultipleRequest { Targets = targets };
-
-            // Act - There is NO DeleteMultipleResponse, just execute
-            var response = service.Execute(request);
-
-            // Assert
-            Assert.NotNull(response);
-
-            // Verify all records deleted
-            var remainingAccounts = context.CreateQuery("account").ToList();
-            Assert.Empty(remainingAccounts);
+            Assert.Equal(unchecked((int)0x8004023B), fault.Detail.ErrorCode);
+            Assert.Equal("DeleteMultiple has not yet been implemented", fault.Message);
+            Assert.Equal(2, context.CreateQuery("account").Count());
         }
 
         [Fact]
@@ -233,10 +222,11 @@ namespace DataverseFakes.Tests.BulkOperationTests
         {
             // Arrange
             var context = new XrmFakedContext();
+            context.MarkAsElasticTable("new_item");
             var service = context.GetOrganizationService();
 
             var targets = new EntityReferenceCollection();
-            targets.Add(new EntityReference("account", Guid.Empty));
+            targets.Add(new EntityReference("new_item", Guid.Empty));
 
             var request = new DeleteMultipleRequest { Targets = targets };
 

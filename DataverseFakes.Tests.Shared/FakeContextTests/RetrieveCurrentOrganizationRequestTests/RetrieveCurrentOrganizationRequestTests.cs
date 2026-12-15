@@ -1,4 +1,6 @@
+using System;
 using Microsoft.Crm.Sdk.Messages;
+using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Organization;
 using Xunit;
 
@@ -28,6 +30,23 @@ namespace DataverseFakes.Tests.FakeContextTests.RetrieveCurrentOrganizationReque
             Assert.Equal("https://contoso.crm4.dynamics.com/", response.Detail.Endpoints[EndpointType.WebApplication]);
             Assert.Equal("https://contoso.crm4.dynamics.com/XRMServices/2011/Organization.svc",
                 response.Detail.Endpoints[EndpointType.OrganizationService]);
+        }
+
+        [Fact]
+        public void Reports_the_organization_WhoAmI_reports()
+        {
+            var context = new XrmFakedContext();
+            var orgId = Guid.NewGuid();
+            var businessUnit = new Entity("businessunit", Guid.NewGuid()) { ["organizationid"] = new EntityReference("organization", orgId) };
+            var user = new Entity("systemuser", Guid.NewGuid()) { ["businessunitid"] = businessUnit.ToEntityReference() };
+            context.Initialize(new[] { businessUnit, user });
+            context.CallerId = user.ToEntityReference();
+            var service = context.GetOrganizationService();
+
+            var detail = ((RetrieveCurrentOrganizationResponse)service.Execute(new RetrieveCurrentOrganizationRequest())).Detail;
+
+            Assert.Equal(orgId, detail.OrganizationId);
+            Assert.Equal(((WhoAmIResponse)service.Execute(new WhoAmIRequest())).OrganizationId, detail.OrganizationId);
         }
     }
 }

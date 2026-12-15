@@ -30,25 +30,34 @@ namespace DataverseFakes.FakeMessageExecutors
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             var req = request as SetStateRequest;
-
-            //We are going to translate a SetStateRequest into an update message basically
-
             var entityName = req.EntityMoniker.LogicalName;
-            var guid = req.EntityMoniker.Id;
-
-            var entityToUpdate = new Entity(entityName) { Id = guid };
-            entityToUpdate["statecode"] = req.State;
-            entityToUpdate["statuscode"] = req.Status;
-
-            // Dataverse maintains system-managed fields for certain entities.
-            // For systemuser, isdisabled is kept in sync with the active/inactive state.
-            if (string.Equals(entityName, "systemuser", StringComparison.OrdinalIgnoreCase) && req.State != null)
-            {
-                entityToUpdate["isdisabled"] = req.State.Value != 0;
-            }
-
             var fakedService = ctx.GetOrganizationService();
-            fakedService.Update(entityToUpdate);
+
+            // As in Dataverse: the steps on SetStateDynamicEntity (not those on SetState) run around the request,
+            // and the Update it makes has the SetStateDynamicEntity context as its steps' ParentContext.
+            var inputs = new ParameterCollection
+            {
+                { "EntityMoniker", req.EntityMoniker },
+                { "State", req.State },
+                { "Status", req.Status },
+            };
+            ctx.RunMessageOperation("SetStateDynamicEntity", req.EntityMoniker, inputs, () =>
+            {
+                // The Update is a SetState translated, built from the inputs as the pre-steps left them.
+                var state = inputs["State"] as OptionSetValue;
+                var entityToUpdate = new Entity(entityName) { Id = req.EntityMoniker.Id };
+                entityToUpdate["statecode"] = state;
+                entityToUpdate["statuscode"] = inputs["Status"] as OptionSetValue;
+
+                // Dataverse maintains system-managed fields for certain entities.
+                // For systemuser, isdisabled is kept in sync with the active/inactive state.
+                if (string.Equals(entityName, "systemuser", StringComparison.OrdinalIgnoreCase) && state != null)
+                {
+                    entityToUpdate["isdisabled"] = state.Value != 0;
+                }
+
+                fakedService.Update(entityToUpdate);
+            }, runsStateSteps: false);
 
             return new SetStateResponse();
         }

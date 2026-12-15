@@ -45,7 +45,6 @@ namespace DataverseFakes.FakeMessageExecutors
         /// <list type="bullet">
         /// <item><description>OpportunityClose or Status is null.</description></item>
         /// <item><description>No opportunity is found with the specified ID.</description></item>
-        /// <item><description>More than one opportunity is found with the specified ID (data integrity error).</description></item>
         /// </list>
         /// </exception>
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
@@ -60,20 +59,20 @@ namespace DataverseFakes.FakeMessageExecutors
                 var opportunityReference = req.OpportunityClose.GetAttributeValue<EntityReference>("opportunityid");
                 var opportunityId = opportunityReference.Id;
 
-                // Get Opportunities (in good scenario, should return 1 record)
-                var opportunities = (from op in ctx.CreateQuery("opportunity")
-                                   where op.Id == opportunityId
-                                   select op);
-
-                // More than one if to check and give better feedback to user
-                if (opportunities.Count() < 1) throw new Exception(string.Format("No Opportunity found with Id = {0}", opportunityId));
-                else if (opportunities.Count() > 1) throw new Exception(string.Format("More than one Opportunity found with Id = {0}", opportunityId));
+                // An ordinary read: the committed record (or this transaction's own version), never another
+                // transaction's uncommitted one.
+                if (ctx.SnapshotRow("opportunity", opportunityId) == null)
+                {
+                    throw new Exception(string.Format("No Opportunity found with Id = {0}", opportunityId));
+                }
                 else
                 {
-                    var opportunity = opportunities.FirstOrDefault();
-                    opportunity.Attributes["statuscode"] = req.Status;
-
-                    ctx.GetOrganizationService().Update(opportunity);
+                    // Only the status is written: copying the whole record back would overwrite the other
+                    // columns with the values just read.
+                    ctx.GetOrganizationService().Update(new Entity("opportunity", opportunityId)
+                    {
+                        ["statuscode"] = req.Status
+                    });
 
                     return new WinOpportunityResponse();
                 }

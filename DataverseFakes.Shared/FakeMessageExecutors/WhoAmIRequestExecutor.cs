@@ -38,7 +38,7 @@ namespace DataverseFakes.FakeMessageExecutors
         {
             var req = request as WhoAmIRequest;
 
-            var callerId = ctx.CallerId.Id;
+            var callerId = ctx.CallerId?.Id ?? Guid.Empty;
 
             var results = new ParameterCollection {
               { "UserId", callerId }
@@ -99,11 +99,21 @@ namespace DataverseFakes.FakeMessageExecutors
             var bu = ctx.CreateQuery("businessunit")
                         .Where(b => b.Id == buId)
                         .SingleOrDefault();
-            var orgRef = bu.GetAttributeValue<EntityReference>("organizationid");
+            var orgRef = bu?.GetAttributeValue<EntityReference>("organizationid");
             orgId = orgRef?.Id ?? Guid.Empty;
           }
 
           return orgId;
+        }
+
+        /// <summary>
+        /// The organization id WhoAmI reports for the caller (from the caller's systemuser row or its business unit),
+        /// or <see cref="Guid.Empty"/> when the caller has no seeded row.
+        /// </summary>
+        internal static Guid GetCallerOrganizationId(XrmFakedContext ctx) {
+          var callerId = ctx.CallerId?.Id ?? Guid.Empty;
+          var user = ctx.CreateQuery("systemuser").Where(u => u.Id == callerId).SingleOrDefault();
+          return user != null ? GetOrganizationId(ctx, user, GetBusinessUnitId(user)) : Guid.Empty;
         }
 
     }

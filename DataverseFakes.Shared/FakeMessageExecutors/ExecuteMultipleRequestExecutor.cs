@@ -87,6 +87,7 @@ namespace DataverseFakes.FakeMessageExecutors
                             ErrorCode = faultException.Detail.ErrorCode,
                             TraceText = faultException.Detail.TraceText
                         };
+                        fault.ErrorDetails.AddRange(faultException.Detail.ErrorDetails);
                     }
                     else
                     {

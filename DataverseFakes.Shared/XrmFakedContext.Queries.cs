@@ -1266,7 +1266,13 @@ namespace DataverseFakes
                     break;
 
                 case ConditionOperator.DoesNotContainValues:
-                    operatorExpression = Expression.Not(TranslateConditionExpressionContainValues(c, getNonBasicValueExpr, containsAttributeExpression));
+                    // Surprising, but verified against a live Dataverse org: not-contain-values on a multi-select choice
+                    // column matches every row - one without a value, one whose values exclude it and one whose values
+                    // include it. Reproduced as observed for multi-select columns (and late-bound ones, which can only be
+                    // multi-select here); any other column type keeps the plain negation of contain-values.
+                    operatorExpression = c.AttributeType == null || c.AttributeType == typeof(OptionSetValueCollection)
+                        ? (Expression)Expression.Constant(true)
+                        : Expression.Not(TranslateConditionExpressionContainValues(c, getNonBasicValueExpr, containsAttributeExpression));
                     break;
 #endif
 
@@ -3338,6 +3344,24 @@ namespace DataverseFakes
                         }
                     }
                 }
+#if FAKE_XRM_EASY_9
+                if (typedExpression.AttributeType == null && typedExpression.ValueOfAttribute == null)
+                {
+                    // A late-bound multi-select choice column: typed from the initialized metadata so its operators
+                    // (eq, ne, in, not-in, contain-values, not-contain-values) compare option sets.
+                    var metadataEntityName = c.EntityName != null ? qe.GetEntityNameFromAlias(c.EntityName) : cEntityName;
+                    var metadataAttributeName = c.AttributeName;
+                    if (c.EntityName == null && c.AttributeName.IndexOf(".") >= 0)
+                    {
+                        metadataEntityName = qe.GetEntityNameFromAlias(c.AttributeName.Split('.')[0]);
+                        metadataAttributeName = c.AttributeName.Split('.')[1];
+                    }
+                    if (context.IsInjectedMultiSelectColumn(metadataEntityName, metadataAttributeName))
+                    {
+                        typedExpression.AttributeType = typeof(OptionSetValueCollection);
+                    }
+                }
+#endif
 
                 ValidateSupportedTypedExpression(typedExpression);
 

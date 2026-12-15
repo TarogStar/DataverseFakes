@@ -11,27 +11,27 @@ using System.Threading;
 
 namespace DataverseFakes
 {
-    /// <summary>
-    /// Partial class containing the opt-in transaction and row-lock simulation.
-    /// </summary>
+    /// <summary>The opt-in transaction and row-lock simulation.</summary>
     public partial class XrmFakedContext : IXrmContext
     {
-        /// <summary>
-        /// Gets or sets a value indicating whether service calls behave as database transactions with row locks.
-        /// When enabled, each top-level service call (and the synchronous plugin pipeline it triggers) is one
-        /// transaction: records it creates, updates or deletes stay locked until it finishes, other callers
-        /// that write those records wait, reads see the last committed data without waiting, and everything
-        /// it wrote is rolled back if it throws.
-        /// Asynchronous plugin steps run after the transaction has committed.
-        /// Off by default. Turn it on only in tests that exercise concurrency or rollback: it adds locking
-        /// work to every call and makes blocked callers wait.
-        /// </summary>
+        /// <summary>Whether service calls behave as database transactions with row locks. Off by default.</summary>
+        /// <remarks>
+        /// Each top-level service call, with the synchronous plugin pipeline it triggers, is one transaction:
+        /// <list type="bullet">
+        /// <item>records it creates, updates or deletes stay locked until it ends; other writers of them wait;</item>
+        /// <item>reads see the last committed data without waiting;</item>
+        /// <item>everything it wrote is rolled back if it throws;</item>
+        /// <item>asynchronous plugin steps run after it commits.</item>
+        /// </list>
+        /// Turn it on only in tests of concurrency or rollback: it adds locking work to every call.
+        /// </remarks>
         public bool UseTransactionSimulation { get; set; }
 
         /// <summary>
-        /// Gets or sets how long a caller waits for a row lock before failing with a timeout fault.
-        /// Only used when <see cref="UseTransactionSimulation"/> is enabled. Defaults to 30 seconds.
+        /// How long a caller waits for a row lock before a timeout fault, with <see cref="UseTransactionSimulation"/>.
+        /// Defaults to 30 seconds.
         /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">Not positive, or above about 24 days.</exception>
         public TimeSpan LockTimeout
         {
             get { return _lockTimeout; }
@@ -48,6 +48,9 @@ namespace DataverseFakes
         private TimeSpan _lockTimeout = TimeSpan.FromSeconds(30);
 
         private readonly RowLockManager _rowLocks = new RowLockManager();
+
+        // How many callers are waiting for a row lock now (tests read it, by reflection, to know one is blocked).
+        internal int LockWaiters => _rowLocks.Waiting;
         // Per-thread state, created the first time the simulation is used so contexts that never turn it
         // on allocate none of it.
         private ThreadLocal<FakeTransaction> _ambientTransactionSlot;
@@ -55,36 +58,51 @@ namespace DataverseFakes
         // While set, CreateQuery shows these rows in their committed version instead of the stored one.
         private ThreadLocal<Dictionary<string, Dictionary<Guid, Entity>>> _committedViewSlot;
 
-        private ThreadLocal<FakeTransaction> AmbientTransactionSlot
+        private ThreadLocal<FakeTransaction> AmbientTransactionSlot => LazyInitializer.EnsureInitialized(ref _ambientTransactionSlot);
+
+        private ThreadLocal<Dictionary<string, Dictionary<Guid, Entity>>> CommittedViewSlot => LazyInitializer.EnsureInitialized(ref _committedViewSlot);
+
+        // The current thread's transaction (or committed view), or null; never allocates.
+        private FakeTransaction AmbientTransaction => _ambientTransactionSlot?.Value;
+
+        private Dictionary<string, Dictionary<Guid, Entity>> CommittedView => _committedViewSlot?.Value;
+
+        /// <summary>Runs <paramref name="body"/> as a transaction, or in the one already running on this thread.</summary>
+        /// <remarks>
+        /// A call that fails inside the transaction (a plugin's service call, say) dooms it, as in Dataverse: even
+        /// when a plugin catches the failure and carries on, the whole transaction is rolled back and faults.
+        /// A failed read (<paramref name="isRead"/>) does not: probed live, a caught failed Retrieve lets the request commit.
+        /// The asynchronous steps it queues run after it (see <see cref="AsRequest{T}"/>).
+        /// </remarks>
+        internal T RunInTransaction<T>(Func<T> body, bool isRead = false)
         {
-            get { return LazyInitializer.EnsureInitialized(ref _ambientTransactionSlot); }
+            return AsRequest(() => RunInTransactionCore(body, isRead));
         }
 
-        private ThreadLocal<Dictionary<string, Dictionary<Guid, Entity>>> CommittedViewSlot
+        private T RunInTransactionCore<T>(Func<T> body, bool isRead)
         {
-            get { return LazyInitializer.EnsureInitialized(ref _committedViewSlot); }
-        }
-
-        // The current thread's transaction, or null; never allocates.
-        private FakeTransaction AmbientTransaction
-        {
-            get { return _ambientTransactionSlot == null ? null : _ambientTransactionSlot.Value; }
-        }
-
-        private Dictionary<string, Dictionary<Guid, Entity>> CommittedView
-        {
-            get { return _committedViewSlot == null ? null : _committedViewSlot.Value; }
-        }
-
-        /// <summary>
-        /// Runs <paramref name="body"/> as a transaction, or joins the one already running on this thread.
-        /// Without <see cref="UseTransactionSimulation"/> it simply runs the body.
-        /// </summary>
-        internal T RunInTransaction<T>(Func<T> body)
-        {
-            if (!UseTransactionSimulation || AmbientTransaction != null)
+            if (!UseTransactionSimulation)
             {
                 return body();
+            }
+
+            var ambient = AmbientTransaction;
+            if (ambient != null)
+            {
+                try
+                {
+                    return body();
+                }
+                catch (Exception ex)
+                {
+                    // A write that failed inside a read (a step's) has already doomed the transaction itself. A
+                    // request the fake does not implement is a limit of the fake, not a failure Dataverse would have.
+                    if (!isRead && !(ex is PullRequestException))
+                    {
+                        ambient.RollbackOnly = true;
+                    }
+                    throw;
+                }
             }
 
             var tx = new FakeTransaction();
@@ -93,6 +111,13 @@ namespace DataverseFakes
             try
             {
                 result = body();
+                if (tx.RollbackOnly)
+                {
+                    // Probed live.
+                    throw FakeOrganizationServiceFault.Create(ErrorCodes.IsvCodeReducedOpenTransactionCount,
+                        "ISV code reduced the open transaction count. Custom plug-ins should not catch exceptions " +
+                        "from OrganizationService calls and continue processing.");
+                }
             }
             catch
             {
@@ -108,24 +133,6 @@ namespace DataverseFakes
             }
 
             EndTransaction(tx);
-
-            // Asynchronous steps: the data is committed and the locks are gone, so each service call
-            // they make is its own transaction. One failing step does not stop the others; the first
-            // failure is rethrown once all have run.
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo firstFailure = null;
-            foreach (var action in tx.AfterCommit)
-            {
-                try
-                {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    firstFailure = firstFailure ?? System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
-                }
-            }
-            firstFailure?.Throw();
-
             return result;
         }
 
@@ -139,227 +146,37 @@ namespace DataverseFakes
         }
 
         /// <summary>
-        /// Runs the action after the current transaction commits, or immediately when there is none.
-        /// </summary>
-        internal void RunAfterCommit(Action action)
-        {
-            var tx = UseTransactionSimulation ? AmbientTransaction : null;
-            if (tx == null)
-            {
-                action();
-            }
-            else
-            {
-                tx.AfterCommit.Add(action);
-            }
-        }
-
-        /// <summary>
         /// Takes the row lock for the current transaction, waiting for another transaction to release it.
-        /// Does nothing outside a transaction (for example while seeding with Initialize).
+        /// Outside a transaction it takes no lock; inside a bulk request it records how to undo the write.
         /// </summary>
         internal void LockRowForWrite(string logicalName, Guid id)
         {
+            if (!LockRow(logicalName, id))
+            {
+                RecordUndo(logicalName, id);
+            }
+        }
+
+        /// <summary>
+        /// Takes the row lock for the current transaction (see <see cref="LockRowForWrite"/>) without recording an
+        /// undo: for a write that records it later, as it writes. Returns false outside a transaction (no lock).
+        /// </summary>
+        internal bool LockRow(string logicalName, Guid id)
+        {
             var tx = UseTransactionSimulation ? AmbientTransaction : null;
             if (tx == null)
             {
-                return;
+                return false;
             }
 
-            _rowLocks.Acquire(tx, logicalName, id, LockTimeout, () =>
-            {
-                ConcurrentDictionary<Guid, Entity> table;
-                Entity stored;
-                return Data.TryGetValue(logicalName, out table) && table.TryGetValue(id, out stored)
-                    ? stored.Clone(stored.GetType())
-                    : null;
-            });
+            _rowLocks.Acquire(tx, logicalName, id, LockTimeout, () => StoredCopy(logicalName, id));
+            return true;
         }
 
         /// <summary>
-        /// An ordinary read, as Dataverse makes it by default: it never waits, and it sees every record in
-        /// its last committed version. A record another transaction has changed shows its values from before
-        /// that change, one it has created is not there and one it has deleted still is. The transaction's
-        /// own changes are visible. This applies to every table the read touches (linked tables included).
-        /// Without <see cref="UseTransactionSimulation"/> it is a plain read.
-        /// </summary>
-        /// <remarks>
-        /// <paramref name="read"/> runs while holding the lock table's monitor, so nothing commits or rolls
-        /// back during it: it must only read the in-memory store, never call the service or wait.
-        /// Probed in a live organization on 2026-12-11: a Retrieve and a query returned at once with the
-        /// committed values while another transaction held an update and an insert.
-        /// </remarks>
-        internal T SnapshotRead<T>(Func<T> read)
-        {
-            if (!UseTransactionSimulation)
-            {
-                return read();
-            }
-
-            var tx = AmbientTransaction;
-            return _rowLocks.Read(() =>
-            {
-                var previousView = CommittedView;
-                CommittedViewSlot.Value = _rowLocks.AllForeignRows(tx);
-                try
-                {
-                    return read();
-                }
-                finally
-                {
-                    CommittedViewSlot.Value = previousView;
-                }
-            });
-        }
-
-        /// <summary>
-        /// Reads one record as an ordinary read (see <see cref="SnapshotRead{T}"/>): its last committed
-        /// version, or this transaction's own. Returns null when the record does not exist.
-        /// </summary>
-        internal Entity SnapshotRow(string logicalName, Guid id)
-        {
-            if (!UseTransactionSimulation)
-            {
-                return RowOf(logicalName, id);
-            }
-
-            var tx = AmbientTransaction;
-            return _rowLocks.Read(() =>
-            {
-                Entity committed;
-                return _rowLocks.TryGetForeignPrior(tx, logicalName, id, out committed) ? committed : RowOf(logicalName, id);
-            });
-        }
-
-        /// <summary>
-        /// Runs a query as Dataverse does: a snapshot read (see <see cref="SnapshotRead{T}"/>), or, with
-        /// <see cref="QueryExpression.NoLock"/> (FetchXML <c>no-lock</c>), a read of the data as stored now,
-        /// uncommitted changes included. Neither waits.
-        /// </summary>
-        internal List<Entity> ReadRows(QueryExpression qe, Func<QueryExpression, List<Entity>> run)
-        {
-            if (!UseTransactionSimulation || qe.NoLock)
-            {
-                return run(qe);
-            }
-
-            return SnapshotRead(() => run(qe));
-        }
-
-        /// <summary>
-        /// A read made to enforce a constraint (alternate-key uniqueness, a referenced record, a Restrict
-        /// relationship, a hierarchy loop). Like a database constraint, it waits for a record another
-        /// transaction is writing whenever that record would change the outcome, judged on both its stored
-        /// and its committed version, and then reads again. <paramref name="read"/> looks at rows of
-        /// <paramref name="logicalName"/> through <see cref="RowsOf"/> / <see cref="RowOf"/>;
-        /// <paramref name="rowsUsed"/> names the rows its result depends on.
-        /// Without <see cref="UseTransactionSimulation"/> it is a plain read.
-        /// </summary>
-        /// <remarks>
-        /// <paramref name="read"/> runs while holding the lock table's monitor: it must only read the
-        /// in-memory store, never call the service or wait on anything. Probed in a live organization on
-        /// 2026-12-11: inserting an alternate-key value another transaction had inserted waited for that
-        /// transaction and then failed as a duplicate.
-        /// </remarks>
-        internal T ConstraintRead<T>(string logicalName, Func<T> read, Func<T, IEnumerable<Guid>> rowsUsed)
-        {
-            if (!UseTransactionSimulation)
-            {
-                return read();
-            }
-
-            var tx = AmbientTransaction;
-            var elapsed = Stopwatch.StartNew();
-
-            return _rowLocks.Read(() =>
-            {
-                while (true)
-                {
-                    // Guards against a read that waits (and so releases the monitor, letting locks change hands
-                    // mid-read): none does today, but if one ever does, read again.
-                    var waits = _rowLocks.WaitCount;
-
-                    var result = read();
-
-                    var foreign = _rowLocks.ForeignRows(tx, logicalName);
-                    if (foreign.Count == 0)
-                    {
-                        if (_rowLocks.WaitCount != waits)
-                        {
-                            continue;
-                        }
-                        return result;
-                    }
-
-                    // What the read depends on in the committed version of the locked rows: a row that matches
-                    // only as last committed (for example before another transaction changed it) counts too.
-                    var storedResult = new HashSet<Guid>(rowsUsed(result));
-                    HashSet<Guid> committedResult;
-                    var previousView = CommittedView;
-                    CommittedViewSlot.Value = WithEntry(previousView, logicalName, foreign);
-                    try
-                    {
-                        committedResult = new HashSet<Guid>(rowsUsed(read()));
-                    }
-                    finally
-                    {
-                        CommittedViewSlot.Value = previousView;
-                    }
-
-                    if (_rowLocks.WaitCount != waits)
-                    {
-                        continue;
-                    }
-
-                    var used = new HashSet<Guid>(storedResult);
-                    used.UnionWith(committedResult);
-                    var blockers = foreign.Keys.Where(used.Contains).ToList();
-                    if (blockers.Count == 0)
-                    {
-                        return result;
-                    }
-
-                    // Releases the monitor while waiting; the loop then reads again.
-                    _rowLocks.WaitForRows(tx, logicalName, blockers, elapsed, LockTimeout);
-                }
-            });
-        }
-
-        /// <summary>
-        /// Reads one record for a constraint check (see <see cref="ConstraintRead{T}"/>): waits while another
-        /// transaction holds it. Returns null when the record does not exist.
-        /// </summary>
-        internal Entity ConstraintRow(string logicalName, Guid id)
-        {
-            if (!UseTransactionSimulation)
-            {
-                return RowOf(logicalName, id);
-            }
-
-            var tx = AmbientTransaction;
-            var elapsed = Stopwatch.StartNew();
-            return _rowLocks.Read(() =>
-            {
-                // Once the row is free (or ours) and the monitor is held, the stored row is committed (or ours).
-                _rowLocks.WaitForRows(tx, logicalName, new[] { id }, elapsed, LockTimeout);
-                return RowOf(logicalName, id);
-            });
-        }
-
-        // A copy of `map` (or a new map) with `key` set, so a nested read keeps the outer read's entries.
-        private static Dictionary<string, TValue> WithEntry<TValue>(Dictionary<string, TValue> map, string key, TValue value)
-        {
-            var copy = map != null ? new Dictionary<string, TValue>(map) : new Dictionary<string, TValue>();
-            copy[key] = value;
-            return copy;
-        }
-
-        /// <summary>
-        /// Validates a write and performs it as one step: no other transaction can take or release a lock in
-        /// between, so a check (a unique key, a referenced record) cannot be overtaken by another write.
-        /// <paramref name="validate"/> may wait for locked rows; it is then run again, because the monitor was
-        /// released while waiting. <paramref name="write"/> must only change the in-memory store.
-        /// Without a transaction it simply runs both.
+        /// Validates a write and performs it as one step, so no other transaction's write can overtake a check
+        /// (a unique key, a referenced record). <paramref name="validate"/> may wait for locked rows and is then
+        /// run again (the monitor was released). <paramref name="write"/> must only change the in-memory store.
         /// </summary>
         internal void StoreAtomically(Action validate, Action write)
         {
@@ -382,45 +199,6 @@ namespace DataverseFakes
                 write();
                 return true;
             });
-        }
-
-        /// <summary>
-        /// The rows of a table as the current read should see them: the stored rows, except inside a
-        /// <see cref="SnapshotRead{T}"/> or the committed pass of a <see cref="ConstraintRead{T}"/>, where
-        /// records other transactions are writing show their committed version. Empty when the table has no rows.
-        /// </summary>
-        internal IEnumerable<Entity> RowsOf(string logicalName)
-        {
-            ConcurrentDictionary<Guid, Entity> table;
-            Data.TryGetValue(logicalName, out table);
-
-            Dictionary<Guid, Entity> committed = null;
-            var view = CommittedView;
-            if (view == null || !view.TryGetValue(logicalName, out committed))
-            {
-                return table != null ? table.Values : Enumerable.Empty<Entity>();
-            }
-
-            // Keep the stored order: a record another transaction holds is shown in its committed version in
-            // its usual place (or left out when it is being created); one it is deleting is added at the end.
-            var rows = new List<Entity>();
-            if (table != null)
-            {
-                foreach (var stored in table.Values)
-                {
-                    Entity prior;
-                    if (!committed.TryGetValue(stored.Id, out prior))
-                    {
-                        rows.Add(stored);
-                    }
-                    else if (prior != null)
-                    {
-                        rows.Add(prior);
-                    }
-                }
-            }
-            rows.AddRange(committed.Where(c => c.Value != null && (table == null || !table.ContainsKey(c.Key))).Select(c => c.Value));
-            return rows;
         }
 
         /// <summary>One row as the current read should see it (see <see cref="RowsOf"/>), or null.</summary>
@@ -457,6 +235,12 @@ namespace DataverseFakes
                     var table = Data.GetOrAdd(prior.Key.Item1, _ => new ConcurrentDictionary<Guid, Entity>());
                     table[prior.Key.Item2] = prior.Value;
                 }
+            }
+
+            // Then the changes kept outside the store, latest first.
+            for (var i = tx.Undo.Count - 1; i >= 0; i--)
+            {
+                tx.Undo[i]();
             }
         }
 

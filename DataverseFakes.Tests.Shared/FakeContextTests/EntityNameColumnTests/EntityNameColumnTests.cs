@@ -23,12 +23,17 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public EntityNameColumnTests()
         {
             var context = new XrmFakedContext();
-            var project = new EntityMetadata { LogicalName = "new_project" };
-            project.SetFieldValue("ObjectTypeCode", ProjectCode);
-            context.InitializeMetadata(project);
+            context.InitializeMetadata(ProjectMetadata());
             _service = context.GetOrganizationService();
             _projectFilterId = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = "new_project" });
             _accountFilterId = _service.Create(new Entity("sdkmessagefilter") { ["primaryobjecttypecode"] = "account" });
+        }
+
+        private static EntityMetadata ProjectMetadata()
+        {
+            var project = new EntityMetadata { LogicalName = "new_project" };
+            project.SetFieldValue("ObjectTypeCode", ProjectCode);
+            return project;
         }
 
         private Guid[] Find(ConditionOperator op, params object[] values)
@@ -64,6 +69,17 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
             Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotEqual, ProjectCode));
             Assert.Equal(2, Find(ConditionOperator.In, ProjectCode, "account").Length);
             Assert.Equal(new[] { _accountFilterId }, Find(ConditionOperator.NotIn, ProjectCode.ToString()));
+        }
+
+        [Fact]
+        public void Not_equal_and_not_in_match_a_row_without_a_table()
+        {
+            // Live ne / not-in return rows whose column is null.
+            var emptyId = _service.Create(new Entity("sdkmessagefilter"));
+            var expected = new[] { _accountFilterId, emptyId }.OrderBy(g => g).ToArray();
+
+            Assert.Equal(expected, Find(ConditionOperator.NotEqual, ProjectCode).OrderBy(g => g).ToArray());
+            Assert.Equal(expected, Find(ConditionOperator.NotIn, "new_project").OrderBy(g => g).ToArray());
         }
 
         [Fact]
@@ -134,12 +150,10 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public void A_column_whose_metadata_type_is_EntityName_resolves_the_code()
         {
             var context = new XrmFakedContext();
-            var project = new EntityMetadata { LogicalName = "new_project" };
-            project.SetFieldValue("ObjectTypeCode", ProjectCode);
             var target = new EntityNameAttributeMetadata { LogicalName = "new_targettable" };
             var rule = new EntityMetadata { LogicalName = "new_rule" };
             rule.SetAttributeCollection(new AttributeMetadata[] { target });
-            context.InitializeMetadata(new[] { project, rule });
+            context.InitializeMetadata(new[] { ProjectMetadata(), rule });
             var service = context.GetOrganizationService();
             var id = service.Create(new Entity("new_rule") { ["new_targettable"] = "new_project" });
             service.Create(new Entity("new_rule") { ["new_targettable"] = "account" });
@@ -153,9 +167,7 @@ namespace DataverseFakes.Tests.FakeContextTests.EntityNameColumnTests
         public void A_registered_step_fires_for_a_filter_that_stores_the_logical_name()
         {
             var context = new XrmFakedContext { UsePipelineSimulation = true };
-            var project = new EntityMetadata { LogicalName = "new_project" };
-            project.SetFieldValue("ObjectTypeCode", ProjectCode);
-            context.InitializeMetadata(project);
+            context.InitializeMetadata(ProjectMetadata());
             var fired = 0;
             context.RegisterPluginStep<CountingPlugin>("Create", new CountingPlugin(() => fired++),
                 ProcessingStepStage.Preoperation, primaryEntityTypeCode: ProjectCode);

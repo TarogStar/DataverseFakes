@@ -55,10 +55,43 @@ namespace DataverseFakes.FakeMessageExecutors
 
             var targetId = ctx.GetRecordUniqueId(target);
 
+            if (deleteRequest.ConcurrencyBehavior == ConcurrencyBehavior.IfRowVersionMatches)
+            {
+                // Verified against a live Dataverse org: the RowVersion is checked after the pre-validation steps and,
+                // on a standard table, before the pre-operation ones (and the cascades); on an elastic table after
+                // those too. A step's fault before the check wins.
+                var elastic = ctx.IsElasticTable(target.LogicalName);
+                var record = new EntityReference(target.LogicalName, targetId);
+                ctx.WithConcurrencyBehavior(request, () => ctx.DeleteEntity(record, () => CheckRowVersion(target, targetId, elastic, ctx), elastic));
+                return new DeleteResponse();
+            }
+
             var service = ctx.GetOrganizationService();
-            service.Delete(target.LogicalName, targetId);
+            ctx.WithConcurrencyBehavior(request, () => service.Delete(target.LogicalName, targetId));
 
             return new DeleteResponse();
+        }
+
+        // Compares the target's RowVersion with the stored version; the delete has locked the row, so no other
+        // transaction changes it before the delete. Verified against a live Dataverse org: a standard table faults
+        // with 0x80060883 for a missing RowVersion and 0x80060882 for a stale one; an elastic table with its 412
+        // fault (0x80048D09) for both.
+        private static void CheckRowVersion(EntityReference target, Guid id, bool elastic, XrmFakedContext ctx)
+        {
+            var stored = ctx.RowOf(target.LogicalName, id);
+            var missing = string.IsNullOrEmpty(target.RowVersion);
+            if (elastic && (missing || stored == null || !UpdateRequestExecutor.VersionMatches(stored, target.RowVersion)))
+            {
+                throw XrmFakedContext.ElasticVersionMismatch(id, "Delete");
+            }
+            if (missing)
+            {
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ConcurrencyVersionNotProvided, UpdateRequestExecutor.VersionNotProvidedMessage);
+            }
+            if (stored != null && !UpdateRequestExecutor.VersionMatches(stored, target.RowVersion))
+            {
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ConcurrencyVersionMismatch, UpdateRequestExecutor.VersionMismatchMessage);
+            }
         }
 
         /// <summary>

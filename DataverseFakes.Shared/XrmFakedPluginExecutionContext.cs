@@ -63,23 +63,25 @@ namespace DataverseFakes
         public bool IsExecutingOffline { get; set; }
 
         /// <summary>
-        /// Gets a value indicating whether the plugin is executing within a database transaction.
-        /// This is automatically calculated based on the Stage and Mode properties:
-        /// true for Pre-operation stage or Post-operation stage with Synchronous mode.
+        /// Gets or sets a value indicating whether the plugin is executing within a database transaction.
+        /// Unless set, it is calculated from the Stage and Mode properties: true for the Pre-operation stage, and for
+        /// the Post-operation stage in Synchronous mode. The pipeline sets it for pre-validation steps: as verified
+        /// against a live Dataverse org, false for a top-level operation's (a client's request, an ExecuteMultiple item,
+        /// a bulk request's records, what an asynchronous or top-level pre-validation step sends), true for one inside
+        /// a transaction (sent by a synchronous stage-20 or stage-40 step, inside an ExecuteTransaction, or written by
+        /// a message such as QualifyLead).
         /// </summary>
-        /// <remarks>
-        /// The setter is provided only to support serialization/deserialization scenarios
-        /// and does not actually modify the calculated value.
-        /// </remarks>
         [DataMember(Order = 7)]
         public bool IsInTransaction
         {
             get
             {
-                return Stage == (int)ProcessingStepStage.Preoperation || Stage == (int)ProcessingStepStage.Postoperation && Mode == (int)ProcessingStepMode.Synchronous;
+                return _isInTransaction ?? (Stage == (int)ProcessingStepStage.Preoperation || Stage == (int)ProcessingStepStage.Postoperation && Mode == (int)ProcessingStepMode.Synchronous);
             }
-            set {  /* This property is writable only to correctly support serialization/deserialization */ }
+            set { _isInTransaction = value; }
         }
+
+        private bool? _isInTransaction;
 
         /// <summary>
         /// Gets or sets a value indicating whether the plugin is executing as part of offline playback
@@ -175,6 +177,9 @@ namespace DataverseFakes
         /// </summary>
         [DataMember(Order = 21)]
         public string PrimaryEntityName { get; set; }
+
+        // Set by the pipeline, whose PrimaryEntityName and PrimaryEntityId are final even when empty or "none".
+        internal bool PrimaryEntitySetByPipeline { get; set; }
 
         /// <summary>
         /// Gets or sets the GUID of the request that triggered the plugin execution.

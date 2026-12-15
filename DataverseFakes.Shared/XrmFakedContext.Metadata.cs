@@ -356,7 +356,7 @@ namespace DataverseFakes
         /// </summary>
         /// <param name="entityLogicalName">The logical name of the entity to add the key to.</param>
         /// <param name="keyAttributes">The array of attribute logical names that form the alternate key.</param>
-        /// <param name="keyDisplayName">Optional display name for the key (not used in uniqueness checking).</param>
+        /// <param name="keyDisplayName">Optional display name for the key (named in the fault for a duplicate value).</param>
         /// <exception cref="ArgumentNullException">Thrown when entityLogicalName is null or whitespace.</exception>
         /// <exception cref="ArgumentException">Thrown when keyAttributes is null or empty.</exception>
         /// <exception cref="FaultException{OrganizationServiceFault}">
@@ -386,7 +386,8 @@ namespace DataverseFakes
 
             var newKey = new EntityKeyMetadata
             {
-                KeyAttributes = keyAttributes
+                KeyAttributes = keyAttributes,
+                DisplayName = string.IsNullOrWhiteSpace(keyDisplayName) ? null : new Label(keyDisplayName, 1033),
             };
 
             var newKeys = new EntityKeyMetadata[existingKeys.Length + 1];
@@ -402,7 +403,7 @@ namespace DataverseFakes
         /// </summary>
         /// <param name="entityLogicalName">The logical name of the entity to add the key to.</param>
         /// <param name="keyAttribute">The attribute logical name that forms the alternate key.</param>
-        /// <param name="keyDisplayName">Optional display name for the key (not used in uniqueness checking).</param>
+        /// <param name="keyDisplayName">Optional display name for the key (named in the fault for a duplicate value).</param>
         public void AddAlternateKey(string entityLogicalName, string keyAttribute, string keyDisplayName = null)
         {
             AddAlternateKey(entityLogicalName, new[] { keyAttribute }, keyDisplayName);

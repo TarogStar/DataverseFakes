@@ -1,6 +1,8 @@
 using Microsoft.Xrm.Sdk;
 using System;
+using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 
 namespace DataverseFakes
 {
@@ -31,6 +33,46 @@ namespace DataverseFakes
         protected StringBuilder _trace { get; set; }
 
         private readonly object _traceLock = new object();
+
+        // Per thread, what each plugin execution running on it traces (innermost last), so a failing step's
+        // fault can carry its own trace and not what another thread's or a nested step wrote meanwhile.
+        private readonly ThreadLocal<Stack<StringBuilder>> _captures = new ThreadLocal<Stack<StringBuilder>>(() => new Stack<StringBuilder>());
+
+        /// <summary>
+        /// Starts collecting what the current thread traces, for one plugin execution; the aggregate trace
+        /// (<see cref="DumpTrace"/>) keeps everything as before. While a nested execution is collecting, it
+        /// alone collects: as in Dataverse, each execution has its own trace.
+        /// </summary>
+        internal TraceCapture BeginCapture()
+        {
+            var buffer = new StringBuilder();
+            _captures.Value.Push(buffer);
+            return new TraceCapture(_captures.Value, buffer);
+        }
+
+        /// <summary>What one plugin execution traced; dispose it when the execution ends.</summary>
+        internal sealed class TraceCapture : IDisposable
+        {
+            private readonly Stack<StringBuilder> _stack;
+            private readonly StringBuilder _buffer;
+
+            internal TraceCapture(Stack<StringBuilder> stack, StringBuilder buffer)
+            {
+                _stack = stack;
+                _buffer = buffer;
+            }
+
+            /// <summary>What the execution has traced so far.</summary>
+            public string Text => _buffer.ToString();
+
+            public void Dispose()
+            {
+                if (_stack.Count > 0 && ReferenceEquals(_stack.Peek(), _buffer))
+                {
+                    _stack.Pop();
+                }
+            }
+        }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="XrmFakedTracingService"/> class.
@@ -75,9 +117,16 @@ namespace DataverseFakes
             {
                 Console.WriteLine(format, args);
 
+                var line = string.Format(format, args);
                 lock (_traceLock)
                 {
-                    _trace.AppendLine(string.Format(format, args));
+                    _trace.AppendLine(line);
+                }
+
+                var captures = _captures.Value;
+                if (captures.Count > 0)
+                {
+                    captures.Peek().AppendLine(line);
                 }
             };
         }

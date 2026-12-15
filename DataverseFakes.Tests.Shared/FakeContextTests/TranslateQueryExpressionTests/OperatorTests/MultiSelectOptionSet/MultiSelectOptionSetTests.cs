@@ -702,7 +702,7 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
         }
 
         [Fact]
-        public void When_executing_a_query_expression_doesnotcontainvalues_operator_excludes_partial_matches_for_int_array_right_hand_side()
+        public void When_executing_a_query_expression_doesnotcontainvalues_operator_returns_every_row_for_int_array_right_hand_side()
         {
             var context = new XrmFakedContext();
 
@@ -721,12 +721,12 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
 
             var entities = service.RetrieveMultiple(qe).Entities;
 
-            Assert.Single(entities);
-            Assert.Equal("null", entities[0]["firstname"]);
+            // As verified against a live Dataverse org, not-contain-values on a multi-select column matches every row.
+            Assert.Equal(5, entities.Count);
         }
 
         [Fact]
-        public void When_executing_a_query_expression_doesnotcontainvalues_operator_excludes_partial_matches_for_out_of_order_string_params_right_hand_side()
+        public void When_executing_a_query_expression_doesnotcontainvalues_operator_returns_every_row_for_out_of_order_string_params_right_hand_side()
         {
             var context = new XrmFakedContext();
 
@@ -745,8 +745,8 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
 
             var entities = service.RetrieveMultiple(qe).Entities;
 
-            Assert.Equal(2, entities.Count);
-            Assert.True(entities.All(e => !(e["firstname"] as string).Contains("3") && !(e["firstname"] as string).Contains("1")));
+            // As verified against a live Dataverse org, not-contain-values on a multi-select column matches every row.
+            Assert.Equal(5, entities.Count);
         }
 
         #region Issue #467 - Late-bound entity tests for ContainValues/DoesNotContainValues
@@ -861,9 +861,8 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
 
             var entities = service.RetrieveMultiple(qe).Entities;
 
-            // Assert - entities 2, 3, and 4 should be returned (those that don't contain value 1)
-            Assert.Equal(3, entities.Count);
-            Assert.True(entities.All(e => (e["firstname"] as string) != "1,2"));
+            // Assert - as verified against a live Dataverse org, every row is returned, the one containing 1 included
+            Assert.Equal(4, entities.Count);
         }
 
         [Fact]
@@ -897,9 +896,9 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
 
             var entities = service.RetrieveMultiple(qe).Entities;
 
-            // Assert - entities with null/missing attribute should be included since they don't contain value 1
-            Assert.Equal(2, entities.Count);
-            Assert.True(entities.All(e => (e["firstname"] as string) != "has value"));
+            // Assert - rows with a null or missing value are included; as verified against a live Dataverse org, so is
+            // the row containing 1
+            Assert.Equal(3, entities.Count);
         }
 
         [Fact]
@@ -1267,8 +1266,10 @@ namespace DataverseFakes.Tests.FakeContextTests.TranslateQueryExpressionTests.Op
 
             var entities = service.RetrieveMultiple(qe).Entities;
 
-            // Assert - should return Account2 (contact has 3,4) and Account3 (contact has null)
-            Assert.Equal(2, entities.Count);
+            // Assert - as verified against a live Dataverse org, not-contain-values matches every row, so every account
+            // with a linked contact is returned
+            Assert.Equal(3, entities.Count);
+            Assert.Contains(entities, e => (e["name"] as string) == "Account1");
             Assert.Contains(entities, e => (e["name"] as string) == "Account2");
             Assert.Contains(entities, e => (e["name"] as string) == "Account3");
         }

@@ -42,8 +42,9 @@ namespace DataverseFakes.FakeMessageExecutors
                 throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "Cannot remove without queue item.");
             }
 
-            var service = ctx.GetOrganizationService();
-            service.Delete("queueitem", queueItemId);
+            // As in Dataverse, the queue item's Delete steps run with the RemoveFromQueue context as ParentContext.
+            ctx.AsPartOfMessage("RemoveFromQueue", "queueitem", Guid.Empty, request.Parameters,
+                () => ctx.GetOrganizationService().Delete("queueitem", queueItemId));
 
             return new RemoveFromQueueResponse();
         }
