@@ -1,10 +1,8 @@
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.ServiceModel;
 using DataverseFakes.Transactions;
 
 namespace DataverseFakes.FakeMessageExecutors
@@ -33,123 +31,103 @@ namespace DataverseFakes.FakeMessageExecutors
         /// <returns>UpsertMultipleResponse</returns>
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
-            var upsertMultipleRequest = request as UpsertMultipleRequest;
-            EntityCollection targets = null;
+            var targets = ExecutorHelpers.GetTargets(request, "UpsertMultipleRequest");
+            var results = new UpsertResponse[targets.Entities.Count];
 
-            // Handle both strongly-typed and loosely-typed requests
-            if (upsertMultipleRequest != null)
-            {
-                targets = upsertMultipleRequest.Targets;
-            }
-            else if (request.Parameters.Contains("Targets"))
-            {
-                targets = (EntityCollection)request.Parameters["Targets"];
-            }
-
-            if (targets == null)
-            {
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
-                    "UpsertMultipleRequest must contain a 'Targets' parameter with an EntityCollection.");
-            }
-
-            if (targets.Entities == null || targets.Entities.Count == 0)
-            {
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
-                    "UpsertMultipleRequest 'Targets' collection cannot be empty.");
-            }
-
-            var service = ctx.GetOrganizationService();
-            var results = new List<UpsertResponse>();
-
-            // UpsertMultiple is transactional - all succeed or all fail
+            // UpsertMultiple is all-or-nothing on a standard table; on an elastic table see XrmFakedContext.StoreElasticWrites.
             try
             {
-                if (ctx.UseTransactionSimulation)
+                // In Dataverse the new records go through CreateMultiple and the existing ones through
+                // UpdateMultiple, both under the UpsertMultiple context.
+                ctx.WithMessageLevel("UpsertMultiple", new ParameterCollection { { "Targets", targets } }, () =>
                 {
-                    // As in Dataverse, every record's pre-operation steps run before any record is written.
-                    ctx.RunInTransaction(() =>
+                    ctx.RunBulkTransaction(targets.EntityName ?? targets.Entities[0].LogicalName, () =>
                     {
-                        var pending = new List<PendingWrite>();
-                        foreach (var entity in targets.Entities)
+                        // Work on copies: copying key values into the attributes must not change the caller's entities.
+                        targets = new EntityCollection(targets.Entities.Select(XrmFakedContext.RequestCopy).ToList()) { EntityName = targets.EntityName };
+                        var creates = new List<int>();
+                        var updates = new List<int>();
+
+                        // As probed, an existing record named twice is updated once, with the first target's values;
+                        // the later position gets the same result.
+                        var firstUpdateOf = new Dictionary<Guid, int>();
+                        var repeats = new Dictionary<int, int>();
+                        for (var i = 0; i < targets.Entities.Count; i++)
                         {
-                            if (entity == null)
+                            Guid id;
+                            if (!ExecutorHelpers.UpsertTargetExists(ctx, targets.Entities[i], out id))
                             {
-                                throw new FaultException<OrganizationServiceFault>(
-                                    new OrganizationServiceFault(),
-                                    "UpsertMultipleRequest 'Targets' collection cannot contain null entities.");
+                                creates.Add(i);
                             }
-
-                            // An ordinary read: committed records only, no waiting (see UpsertRequestExecutor).
-                            var exists = entity.Id != Guid.Empty && ctx.SnapshotRow(entity.LogicalName, entity.Id) != null;
-
-                            var write = exists ? ctx.BeginUpdate(entity) : ctx.BeginCreate(entity);
-                            pending.Add(write);
-
-                            var upsertResult = new UpsertResponse();
-                            upsertResult.Results.Add("RecordCreated", !exists);
-                            upsertResult.Results.Add("Target", new EntityReference(entity.LogicalName, write.Id));
-                            results.Add(upsertResult);
+                            else if (firstUpdateOf.ContainsKey(id))
+                            {
+                                repeats[i] = firstUpdateOf[id];
+                            }
+                            else
+                            {
+                                // Update the record found, not whatever the key names by the time the update looks it up
+                                // again (a pre-validation step, or another transaction, may move the key in between), as
+                                // Upsert does. The target is the request's copy.
+                                targets.Entities[i].Id = id;
+                                firstUpdateOf[id] = i;
+                                updates.Add(i);
+                            }
                         }
 
-                        pending.ForEach(p => p.Store());
-                        pending.ForEach(p => p.Post());
+                        // The two go stage by stage together: no update's pre-operation steps see the new records.
+                        var parts = new[] { Tuple.Create(creates, true), Tuple.Create(updates, false) }.Where(p => p.Item1.Count > 0).ToList();
+                        var groups = parts.Select(p => Group(ctx, targets, p.Item1, p.Item2)).ToArray();
+                        var writes = ctx.RunBulkWrites(groups);
+                        for (var g = 0; g < groups.Length; g++)
+                        {
+                            for (var n = 0; n < parts[g].Item1.Count; n++)
+                            {
+                                var result = new UpsertResponse();
+                                result.Results.Add("RecordCreated", parts[g].Item2);
+                                result.Results.Add("Target", new EntityReference(groups[g].Targets.Entities[n].LogicalName, writes[g][n].Id));
+                                results[parts[g].Item1[n]] = result;
+                            }
+                        }
+                        foreach (var repeat in repeats)
+                        {
+                            var first = results[repeat.Value];
+                            var result = new UpsertResponse();
+                            result.Results.Add("RecordCreated", false);
+                            result.Results.Add("Target", new EntityReference(first.Target.LogicalName, first.Target.Id));
+                            results[repeat.Key] = result;
+                        }
                     });
-                }
-                else foreach (var entity in targets.Entities)
-                {
-                    if (entity == null)
-                    {
-                        throw new FaultException<OrganizationServiceFault>(
-                            new OrganizationServiceFault(),
-                            "UpsertMultipleRequest 'Targets' collection cannot contain null entities.");
-                    }
+                    return true;
+                });
 
-                    bool recordCreated = false;
-                    Guid id = entity.Id;
-
-                    // Check if entity exists - thread-safe access
-                    bool exists = false;
-                    if (id != Guid.Empty)
-                    {
-                        ConcurrentDictionary<Guid, Entity> entityDict;
-                        exists = ctx.Data.TryGetValue(entity.LogicalName, out entityDict) &&
-                                entityDict.ContainsKey(id);
-                    }
-
-                    if (exists)
-                    {
-                        // Update existing record
-                        service.Update(entity);
-                        recordCreated = false;
-                    }
-                    else
-                    {
-                        // Create new record
-                        id = service.Create(entity);
-                        recordCreated = true;
-                    }
-
-                    var upsertResult = new UpsertResponse();
-                    upsertResult.Results.Add("RecordCreated", recordCreated);
-                    upsertResult.Results.Add("Target", new EntityReference(entity.LogicalName, id));
-                    results.Add(upsertResult);
-                }
-
-                // All upserts succeeded
                 var response = new UpsertMultipleResponse();
-                response["Results"] = results.ToArray();
-
+                response["Results"] = results;
                 return response;
             }
             catch (Exception ex)
             {
                 // The writes are rolled back only when XrmFakedContext.UseTransactionSimulation is on.
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault { Message = $"UpsertMultiple operation failed: {ex.Message}" },
-                    ex.Message);
+                // As probed, a new id named twice fails as CreateMultiple's does.
+                throw ExecutorHelpers.Failed("UpsertMultiple", ex);
             }
+        }
+
+        // The records at the given positions, written through one bulk message.
+        private static XrmFakedContext.BulkWriteGroup Group(XrmFakedContext ctx, EntityCollection targets, List<int> positions, bool create)
+        {
+            var records = new EntityCollection(positions.Select(i => targets.Entities[i]).ToList()) { EntityName = targets.EntityName };
+
+            // As probed, on an elastic table no Create, CreateMultiple, Update or UpdateMultiple
+            // step runs for the records, and their columns are not validated (a too-long text is stored).
+            var elastic = ctx.IsElasticTable(records.EntityName ?? records.Entities.FirstOrDefault()?.LogicalName);
+            Func<Entity, PendingWrite> begin = elastic
+                ? (create ? (Func<Entity, PendingWrite>)ctx.BeginElasticUpsertCreate : ctx.BeginElasticUpsertUpdate)
+                : (create ? (Func<Entity, PendingWrite>)ctx.BeginBulkCreate : ctx.BeginBulkUpdate);
+            return new XrmFakedContext.BulkWriteGroup(create ? "CreateMultiple" : "UpdateMultiple", records, begin, positions)
+            {
+                RequestName = "UpsertMultiple",
+                RunsSteps = !elastic,
+            };
         }
 
         /// <summary>

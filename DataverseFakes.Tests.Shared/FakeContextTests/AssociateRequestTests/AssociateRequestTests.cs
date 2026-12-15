@@ -5,6 +5,7 @@ using Microsoft.Xrm.Sdk.Messages;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.ServiceModel;
 using Xunit;
 
 namespace DataverseFakes.Tests.FakeContextTests.AssociateRequestTests
@@ -125,7 +126,8 @@ namespace DataverseFakes.Tests.FakeContextTests.AssociateRequestTests
                 },
                 Relationship = new Relationship("fakeRelationship")
             };
-            Assert.Throws<Exception>(() => executor.Execute(req, context));
+            var fault = Assert.Throws<FaultException<OrganizationServiceFault>>(() => executor.Execute(req, context));
+            Assert.Equal((int)ErrorCodes.ObjectDoesNotExist, fault.Detail.ErrorCode);
         }
 
         [Fact]
@@ -159,7 +161,8 @@ namespace DataverseFakes.Tests.FakeContextTests.AssociateRequestTests
                 },
                 Relationship = new Relationship("fakeRelationship")
             };
-            Assert.Throws<Exception>(() => executor.Execute(req, context));
+            var fault = Assert.Throws<FaultException<OrganizationServiceFault>>(() => executor.Execute(req, context));
+            Assert.Equal((int)ErrorCodes.ObjectDoesNotExist, fault.Detail.ErrorCode);
         }
     }
 }

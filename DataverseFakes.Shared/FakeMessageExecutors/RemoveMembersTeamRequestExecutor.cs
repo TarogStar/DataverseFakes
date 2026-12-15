@@ -42,8 +42,6 @@ namespace DataverseFakes.FakeMessageExecutors
                 throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "MemberIds parameter is required");
             }
 
-            var service = ctx.GetOrganizationService();
-
             // Find the list
             var team = ctx.CreateQuery("team").FirstOrDefault(e => e.Id == req.TeamId);
 
@@ -78,7 +76,7 @@ namespace DataverseFakes.FakeMessageExecutors
 
                 if (teamMember != null)
                 {
-                    service.Delete("teammembership", teamMember.Id);
+                    ctx.DeleteRecordWithoutPipeline("teammembership", teamMember.Id);
                 }
             }
 

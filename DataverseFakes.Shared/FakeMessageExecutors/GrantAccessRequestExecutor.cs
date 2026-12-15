@@ -37,7 +37,7 @@ namespace DataverseFakes.FakeMessageExecutors
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             GrantAccessRequest req = (GrantAccessRequest)request;
-            ctx.AccessRightsRepository.GrantAccessTo(req.Target, req.PrincipalAccess);
+            ctx.ChangeAccessRights(req.Target, req.PrincipalAccess.Principal, () => ctx.AccessRightsRepository.GrantAccessTo(req.Target, req.PrincipalAccess));
             return new GrantAccessResponse();
         }
 

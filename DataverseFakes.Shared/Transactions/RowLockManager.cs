@@ -8,7 +8,7 @@ using System.Threading;
 namespace DataverseFakes.Transactions
 {
     /// <summary>
-    /// One simulated database transaction. Everything except <see cref="AfterCommit"/> is guarded by
+    /// One simulated database transaction. Everything except the owner-thread-only fields is guarded by
     /// the <see cref="RowLockManager"/> monitor, because other threads read it while they wait.
     /// </summary>
     internal sealed class FakeTransaction
@@ -19,8 +19,14 @@ namespace DataverseFakes.Transactions
         /// <summary>The transaction this one is currently blocked on, used to detect deadlocks.</summary>
         public FakeTransaction WaitingFor;
 
-        /// <summary>Work to run once the transaction has committed (asynchronous plugin steps). Owner thread only.</summary>
-        public readonly List<Action> AfterCommit = new List<Action>();
+        /// <summary>Undoes changes kept outside the store, run on rollback. Owner thread only.</summary>
+        public readonly List<Action> Undo = new List<Action>();
+
+        /// <summary>
+        /// Set when a call inside the transaction failed: it can then only roll back, even if the failure was caught.
+        /// Owner thread only.
+        /// </summary>
+        public bool RollbackOnly;
     }
 
     /// <summary>
@@ -45,6 +51,9 @@ namespace DataverseFakes.Transactions
         // Counts every wait on the monitor. A caller holding the monitor that sees it unchanged across a
         // piece of work knows the monitor was never released during it, so no lock changed hands.
         private long _waits;
+
+        // How many callers are waiting for a row right now.
+        private int _waiting;
 
         // Table logical name -> row id -> owning transaction.
         private readonly Dictionary<string, Dictionary<Guid, FakeTransaction>> _owners =
@@ -114,11 +123,7 @@ namespace DataverseFakes.Transactions
             return rows;
         }
 
-        /// <summary>
-        /// The rows of every table held by transactions other than <paramref name="reader"/>, mapped to
-        /// their committed version (null when the row did not exist before that transaction).
-        /// Caller holds the monitor (inside <see cref="Read{T}"/>).
-        /// </summary>
+        /// <summary><see cref="ForeignRows"/> of every table that has any. Caller holds the monitor.</summary>
         public Dictionary<string, Dictionary<Guid, Entity>> AllForeignRows(FakeTransaction reader)
         {
             var view = new Dictionary<string, Dictionary<Guid, Entity>>();
@@ -163,13 +168,36 @@ namespace DataverseFakes.Transactions
         }
 
         /// <summary>
+        /// Like <see cref="WaitForRows"/>, but waits only for the transaction holding the first of the rows now to
+        /// release it, not for whichever transaction locks it next: the caller then reads again, so a row that no
+        /// longer matters once released is not waited for. Caller holds the monitor.
+        /// </summary>
+        public void WaitForRelease(FakeTransaction reader, string logicalName, IEnumerable<Guid> ids, Stopwatch elapsed, TimeSpan timeout)
+        {
+            foreach (var id in ids)
+            {
+                var owner = OwnerOf(logicalName, id);
+                if (owner == null || owner == reader)
+                {
+                    continue;
+                }
+
+                while (OwnerOf(logicalName, id) == owner)
+                {
+                    WaitOnce(reader, owner, logicalName, id, elapsed, timeout);
+                }
+                return;
+            }
+        }
+
+        /// <summary>How many callers are waiting for a row lock now. Tests use it to know a caller is blocked.</summary>
+        public int Waiting => Volatile.Read(ref _waiting);
+
+        /// <summary>
         /// How many times any caller has waited on the monitor. Read it while holding the monitor (inside
         /// <see cref="Read{T}"/>): if it is unchanged after some work, the monitor was held throughout.
         /// </summary>
-        public long WaitCount
-        {
-            get { return _waits; }
-        }
+        public long WaitCount => _waits;
 
         /// <summary>Releases every lock the transaction holds and wakes the waiters.</summary>
         public void ReleaseAll(FakeTransaction tx)
@@ -206,21 +234,24 @@ namespace DataverseFakes.Transactions
             FakeTransaction owner;
             while ((owner = OwnerOf(logicalName, id)) != null && owner != waiter)
             {
-                var remaining = timeout - elapsed.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw Fault(SqlTimeoutErrorCode,
-                        $"Lock wait timed out after {timeout.TotalSeconds:0.###} s waiting for {logicalName} {id}: " +
-                        "another transaction still holds the row lock. (UseTransactionSimulation; see LockTimeout.)");
-                }
+                WaitOnce(waiter, owner, logicalName, id, elapsed, timeout);
+            }
+        }
 
-                _waits++;
-                if (waiter == null)
-                {
-                    Monitor.Wait(_sync, remaining);
-                    continue;
-                }
+        // Waits once (until a release or the timeout) for `owner`, which holds the row. Caller holds _sync.
+        private void WaitOnce(FakeTransaction waiter, FakeTransaction owner, string logicalName, Guid id, Stopwatch elapsed, TimeSpan timeout)
+        {
+            var remaining = timeout - elapsed.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw Fault(SqlTimeoutErrorCode,
+                    $"Lock wait timed out after {timeout.TotalSeconds:0.###} s waiting for {logicalName} {id}: " +
+                    "another transaction still holds the row lock. (UseTransactionSimulation; see LockTimeout.)");
+            }
 
+            _waits++;
+            if (waiter != null)
+            {
                 for (var blocker = owner; blocker != null; blocker = blocker.WaitingFor)
                 {
                     if (blocker == waiter)
@@ -230,13 +261,18 @@ namespace DataverseFakes.Transactions
                             "and has been chosen as the deadlock victim. (UseTransactionSimulation)");
                     }
                 }
-
                 waiter.WaitingFor = owner;
-                try
-                {
-                    Monitor.Wait(_sync, remaining);
-                }
-                finally
+            }
+
+            _waiting++;
+            try
+            {
+                Monitor.Wait(_sync, remaining);
+            }
+            finally
+            {
+                _waiting--;
+                if (waiter != null)
                 {
                     waiter.WaitingFor = null;
                 }
@@ -258,7 +294,45 @@ namespace DataverseFakes.Transactions
     internal sealed class PendingWrite
     {
         public Guid Id;
+
+        /// <summary>The record as the pipeline steps see it.</summary>
+        public Entity Target;
+
+        /// <summary>
+        /// In a bulk request, locks the record the write stores (an update also reads it as the write changes it),
+        /// once every record's pre-validation steps have run (they run before the lock); otherwise null (already done).
+        /// </summary>
+        public Action Acquire;
+
+        /// <summary>
+        /// In a bulk request, the record's pre-operation steps, run after the bulk message's own; otherwise null
+        /// (they already ran).
+        /// </summary>
+        public Action PreOperation;
+
+        /// <summary>The record before the write (Update), or null.</summary>
+        public Entity PreImage;
+
+        /// <summary>The stored record after the write, once stored.</summary>
+        public Func<Entity> PostImage;
+
         public Action Store;
         public Action Post;
+
+        /// <summary>The column checks <see cref="Store"/> makes first (see XrmFakedContext.ValidateColumnValues), or null.</summary>
+        public Action ValidateColumns;
+
+        /// <summary>
+        /// A record of an UpdateMultiple on an elastic table that does not exist: its pre-stage steps still run,
+        /// then the request fails before any write (see XrmFakedContext.StoreElasticWrites).
+        /// </summary>
+        public bool Missing;
+
+        public Guid Complete()
+        {
+            Store();
+            Post();
+            return Id;
+        }
     }
 }

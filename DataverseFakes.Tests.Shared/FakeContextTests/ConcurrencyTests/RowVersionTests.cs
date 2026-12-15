@@ -206,9 +206,9 @@ namespace DataverseFakes.Tests.FakeContextTests.ConcurrencyTests
 
             // Act & Assert
             var exception = Assert.Throws<FaultException<OrganizationServiceFault>>(() => service.Execute(request));
-            // Error message now mentions both RowVersion and versionnumber as valid options
-            Assert.Contains("RowVersion", exception.Message);
-            Assert.Contains("versionnumber", exception.Message);
+            // The fault a live org gives.
+            Assert.Equal((int)ErrorCodes.ConcurrencyVersionNotProvided, exception.Detail.ErrorCode);
+            Assert.Equal("The RowVersion property must be provided when the value of ConcurrencyBehavior is IfVersionMatches.", exception.Message);
         }
 
         [Fact]

@@ -374,6 +374,22 @@ namespace DataverseFakes.Extensions.FetchXml
         }
 
         /// <summary>
+        /// The logical name of the table whose link-entity has the alias a condition's <c>entityname</c> gives, or
+        /// <c>null</c> when there is no such link-entity (or no <c>entityname</c>).
+        /// </summary>
+        private static string LinkEntityNamedByAlias(XElement condition, string alias)
+        {
+            if (string.IsNullOrWhiteSpace(alias))
+            {
+                return null;
+            }
+
+            var link = condition.Document?.Descendants().FirstOrDefault(e =>
+                e.Name.LocalName.Equals("link-entity") && alias.Equals(e.GetAttribute("alias")?.Value));
+            return link?.GetAttribute("name")?.Value;
+        }
+
+        /// <summary>
         /// Converts a link-entity node into a <see cref="LinkEntity"/> object.
         /// </summary>
         /// <param name="el">The link-entity element.</param>
@@ -841,7 +857,8 @@ namespace DataverseFakes.Extensions.FetchXml
             object[] values = null;
 
 
-            var entityName = GetAssociatedEntityNameForConditionExpression(elem);
+            // A condition naming a link-entity alias (entityname) is about that table's column, wherever the filter sits.
+            var entityName = LinkEntityNamedByAlias(elem, conditionEntityName) ?? GetAssociatedEntityNameForConditionExpression(elem);
 
             //Find values inside the condition expression, if apply
             values = elem
@@ -1104,6 +1121,14 @@ namespace DataverseFakes.Extensions.FetchXml
                 }
             }
 
+#if FAKE_XRM_EASY_9
+            // A late-bound multi-select choice column known from the initialized metadata: its values are option numbers.
+            int optionValue;
+            if (ctx.IsInjectedMultiSelectColumn(sEntityName, sAttributeName) && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out optionValue))
+            {
+                return optionValue;
+            }
+#endif
 
             //Try parsing a guid
             Guid gOut = Guid.Empty;

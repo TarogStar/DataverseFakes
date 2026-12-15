@@ -552,7 +552,7 @@ namespace DataverseFakes
         /// </remarks>
         public static void FakeExecute(XrmFakedContext context, IOrganizationService fakedService)
         {
-            Func<OrganizationRequest, OrganizationResponse> executeCore = (req) =>
+            Func<OrganizationRequest, OrganizationResponse> executeCore = (req) => context.RunRequestWork(req, () =>
             {
                 if (context.ExecutionMocks.ContainsKey(req.GetType()))
                     return context.ExecutionMocks[req.GetType()].Invoke(req);
@@ -566,18 +566,35 @@ namespace DataverseFakes
                     return context.GenericFakeMessageExecutors[req.RequestName].Execute(req, context);
 
                 throw PullRequestException.NotImplementedOrganizationRequest(req.GetType());
-            };
+            });
 
-            // Each request is one transaction, except ExecuteMultiple whose inner requests commit separately.
+            // Each request is one transaction, except ExecuteMultiple whose inner requests commit separately and a
+            // bulk request on an elastic table, which has none (its asynchronous steps still wait for it, see AsRequest).
             Func<OrganizationRequest, OrganizationResponse> execute = (req) =>
-                req is ExecuteMultipleRequest
-                    ? executeCore(req)
-                    : context.RunInTransaction(() => executeCore(req));
+                req is ExecuteMultipleRequest ? executeCore(req)
+                : context.IsElasticBulkRequest(req) ? context.AsRequest(() => executeCore(req))
+                : context.RunInTransaction(() => executeCore(req), IsReadRequest(req));
 
             // Compute the result inside ReturnsLazily: passing it from Invokes via a captured
             // variable races when the service is called concurrently.
             A.CallTo(() => fakedService.Execute(A<OrganizationRequest>._))
-                .ReturnsLazily((OrganizationRequest req) => execute(req));
+                .ReturnsLazily((OrganizationRequest req) => ServiceCall(() => execute(req)));
+        }
+
+        // The messages the fake implements that never write.
+        private static readonly HashSet<string> ReadOnlyMessages = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Retrieve", "RetrieveMultiple", "RetrieveAllEntities", "RetrieveAllOptionSets", "RetrieveAttribute",
+            "RetrieveCurrentOrganization", "RetrieveEntity", "RetrieveExchangeRate", "RetrieveMetadataChanges",
+            "RetrieveOptionSet", "RetrievePrincipalAccess", "RetrieveRelationship", "RetrieveSharedPrincipalsAndAccess",
+            "RetrieveVersion", "ExecuteFetch", "FetchXmlToQueryExpression", "InitializeFrom", "UtcTimeFromLocalTime", "WhoAmI",
+        };
+
+        // Whether a request only reads, so its failure does not doom the transaction a plugin makes it in, as a
+        // failed service.Retrieve does not (probed live).
+        private static bool IsReadRequest(OrganizationRequest req)
+        {
+            return ReadOnlyMessages.Contains(req.RequestName ?? string.Empty);
         }
 
         /// <summary>
@@ -589,7 +606,7 @@ namespace DataverseFakes
         public static void FakeAssociate(XrmFakedContext context, IOrganizationService fakedService)
         {
             A.CallTo(() => fakedService.Associate(A<string>._, A<Guid>._, A<Relationship>._, A<EntityReferenceCollection>._))
-                .Invokes((string entityName, Guid entityId, Relationship relationship, EntityReferenceCollection entityCollection) =>
+                .Invokes((string entityName, Guid entityId, Relationship relationship, EntityReferenceCollection entityCollection) => ServiceCall(() =>
                 {
                     if (context.FakeMessageExecutors.ContainsKey(typeof(AssociateRequest)))
                     {
@@ -603,7 +620,7 @@ namespace DataverseFakes
                     }
                     else
                         throw PullRequestException.NotImplementedOrganizationRequest(typeof(AssociateRequest));
-                });
+                }));
         }
 
         /// <summary>
@@ -615,7 +632,7 @@ namespace DataverseFakes
         public static void FakeDisassociate(XrmFakedContext context, IOrganizationService fakedService)
         {
             A.CallTo(() => fakedService.Disassociate(A<string>._, A<Guid>._, A<Relationship>._, A<EntityReferenceCollection>._))
-                .Invokes((string entityName, Guid entityId, Relationship relationship, EntityReferenceCollection entityCollection) =>
+                .Invokes((string entityName, Guid entityId, Relationship relationship, EntityReferenceCollection entityCollection) => ServiceCall(() =>
                 {
                     if (context.FakeMessageExecutors.ContainsKey(typeof(DisassociateRequest)))
                     {
@@ -629,7 +646,7 @@ namespace DataverseFakes
                     }
                     else
                         throw PullRequestException.NotImplementedOrganizationRequest(typeof(DisassociateRequest));
-                });
+                }));
         }
 
         /// <summary>
@@ -653,7 +670,7 @@ namespace DataverseFakes
             //refactored from RetrieveMultipleExecutor
             // Computed inside ReturnsLazily so concurrent calls can't see each other's results.
             A.CallTo(() => fakedService.RetrieveMultiple(A<QueryBase>._))
-                .ReturnsLazily((QueryBase req) => retriveMultiple(req));
+                .ReturnsLazily((QueryBase req) => ServiceCall(() => retriveMultiple(req)));
         }
 
         /// <summary>

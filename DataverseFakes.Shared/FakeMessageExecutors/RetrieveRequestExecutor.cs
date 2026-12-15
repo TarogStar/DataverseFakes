@@ -96,21 +96,24 @@ namespace DataverseFakes.FakeMessageExecutors
                 throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "Required field 'ColumnSet' is missing");
             }
 
-            var id = context.GetRecordUniqueId(request.Target);
-
-            //Entity logical name exists, so , check if the requested entity exists
-            Entity foundEntity = context.SnapshotRow(entityName, id);
+            // The key is resolved and the row read in one snapshot, so a row whose key another transaction changes
+            // meanwhile is never returned with values that did not match the request.
+            Guid id = Guid.Empty;
+            Entity foundEntity = context.SnapshotRead(() =>
+            {
+                id = context.GetRecordUniqueId(request.Target);
+                return context.RowOf(entityName, id);
+            });
             if (foundEntity != null)
             {
                 //Return the subset of columns requested only
                 var reflectedType = context.FindReflectedType(entityName);
 
-                //Entity found => return only the subset of columns specified or all of them
-                var resultEntity = foundEntity.Clone(reflectedType, context);
-                if (!columnSet.AllColumns)
-                {
-                    resultEntity = resultEntity.ProjectAttributes(columnSet, context);
-                }
+                //Entity found => return only the subset of columns specified or all of them. The version comes from
+                // the same copy as the values: the stored record may change meanwhile (without transactions).
+                var copy = foundEntity.Clone(reflectedType, context);
+                var resultEntity = columnSet.AllColumns ? copy : copy.ProjectAttributes(columnSet, context);
+                resultEntity = EntityExtensions.WithRowVersion(resultEntity, copy);
 
                 if (isCalendar)
                 {

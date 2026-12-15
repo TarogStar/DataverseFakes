@@ -1,3 +1,4 @@
+using DataverseFakes.Extensions;
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using System;
@@ -18,6 +19,11 @@ namespace DataverseFakes.FakeMessageExecutors
     /// </remarks>
     public class UpdateRequestExecutor : IFakeMessageExecutor
     {
+        // The fault message of an IfRowVersionMatches write whose version is not the stored one.
+        // As a live org reports them, for Update and Delete.
+        internal const string VersionMismatchMessage = "The version of the existing record doesn't match the RowVersion property provided.";
+        internal const string VersionNotProvidedMessage = "The RowVersion property must be provided when the value of ConcurrencyBehavior is IfVersionMatches.";
+
         /// <summary>
         /// Determines whether this executor can handle the specified organization request.
         /// </summary>
@@ -50,72 +56,103 @@ namespace DataverseFakes.FakeMessageExecutors
 
             var target = (Entity)request.Parameters["Target"];
 
-            // Check for ConcurrencyBehavior
-            if (updateRequest.ConcurrencyBehavior == ConcurrencyBehavior.IfRowVersionMatches)
+            // Verified against a live Dataverse org: an elastic table does not check an Update without a RowVersion.
+            var elastic = ctx.IsElasticTable(target.LogicalName);
+            if (updateRequest.ConcurrencyBehavior == ConcurrencyBehavior.IfRowVersionMatches && (!elastic || HasRowVersion(target)))
             {
-                ValidateConcurrency(target, ctx);
+                // Verified against a live Dataverse org: the RowVersion is checked after the pre-validation steps and,
+                // on a standard table, before the pre-operation ones; on an elastic table after those too. A step's
+                // fault before the check wins.
+                var versioned = ResolveKeyedTarget(target, ctx);
+                ctx.WithConcurrencyBehavior(request, () => ctx.UpdateEntity(versioned, () =>
+                {
+                    if (!HasRowVersion(versioned))
+                    {
+                        throw VersionNotProvided();
+                    }
+                    CheckRowVersion(ctx, versioned, versioned.Id);
+                }, afterPreOperation: elastic));
+                return new UpdateResponse();
             }
 
             var service = ctx.GetOrganizationService();
-            service.Update(target);
+            ctx.WithConcurrencyBehavior(request, () => service.Update(target));
 
             return new UpdateResponse();
         }
 
         /// <summary>
-        /// Validates the concurrency by comparing the provided RowVersion with the stored version.
+        /// The target to write and check: one addressed by alternate key gets the id of the record the key names, and
+        /// that record is the one written (resolving the key again could find a record another transaction committed
+        /// meanwhile, unchecked). A key that matches nothing fails now, as the update itself would.
         /// </summary>
-        /// <param name="target">The entity being updated.</param>
-        /// <param name="ctx">The fake context containing the stored entity.</param>
-        /// <exception cref="FaultException{OrganizationServiceFault}">
-        /// Thrown when the RowVersion is not provided or when it doesn't match the stored version.
-        /// </exception>
-        private void ValidateConcurrency(Entity target, XrmFakedContext ctx)
+        private static Entity ResolveKeyedTarget(Entity target, XrmFakedContext ctx)
         {
-            // Check if RowVersion was provided
-            if (!target.Contains("versionnumber") && string.IsNullOrEmpty(target.RowVersion))
+            if (target.Id != Guid.Empty || target.KeyAttributes.Count == 0)
             {
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
-                    "When ConcurrencyBehavior is set to IfRowVersionMatches, you must provide either the RowVersion property (as a string) or the versionnumber attribute (as a long) on the target entity.");
+                return target;
             }
 
-            // Get stored entity
-            // With transactions simulated, lock the row first: the check then sees the committed version and
-            // no other transaction can change it before this update is written.
-            if (target.Id != Guid.Empty)
+            var id = ctx.GetRecordUniqueId(target.ToEntityReferenceWithKeyAttributes(), validate: true);
+            var rowVersion = target.RowVersion;
+            target = target.Clone(target.GetType());
+            target.Id = id;
+            target.RowVersion = rowVersion; // Clone does not copy it.
+            return target;
+        }
+
+        /// <summary>Whether a target carries a RowVersion (or a versionnumber column).</summary>
+        internal static bool HasRowVersion(Entity target)
+        {
+            return target.Contains("versionnumber") || !string.IsNullOrEmpty(target.RowVersion);
+        }
+
+        internal static FaultException<OrganizationServiceFault> VersionNotProvided()
+        {
+            return FakeOrganizationServiceFault.Create(ErrorCodes.ConcurrencyVersionNotProvided, VersionNotProvidedMessage);
+        }
+
+        /// <summary>
+        /// Faults when a target's RowVersion is not the stored version of record <paramref name="id"/> (a record that
+        /// does not exist is left to the write to report). With transactions simulated the row is locked first: the
+        /// check then sees the committed version and no other transaction can change it before the write.
+        /// </summary>
+        internal static void CheckRowVersion(XrmFakedContext ctx, Entity target, Guid id)
+        {
+            if (id != Guid.Empty)
             {
-                ctx.LockRowForWrite(target.LogicalName, target.Id);
+                ctx.LockRowForWrite(target.LogicalName, id);
             }
 
             ConcurrentDictionary<Guid, Entity> entityDict;
             Entity storedEntity;
             if (!ctx.Data.TryGetValue(target.LogicalName, out entityDict) ||
-                !entityDict.TryGetValue(target.Id, out storedEntity))
+                !entityDict.TryGetValue(id, out storedEntity))
             {
-                return; // Let normal update handle missing entity
+                return;
             }
-            var storedVersion = storedEntity.Contains("versionnumber")
-                ? storedEntity.GetAttributeValue<long>("versionnumber")
-                : 0L;
+            var matches = !string.IsNullOrEmpty(target.RowVersion)
+                ? VersionMatches(storedEntity, target.RowVersion)
+                : StoredVersion(storedEntity) == target.GetAttributeValue<long>("versionnumber");
+            if (!matches)
+            {
+                // Verified against a live Dataverse org: an elastic table reports the storage's HTTP 412 instead.
+                throw ctx.IsElasticTable(target.LogicalName)
+                    ? XrmFakedContext.ElasticVersionMismatch(id)
+                    : FakeOrganizationServiceFault.Create(ErrorCodes.ConcurrencyVersionMismatch, VersionMismatchMessage);
+            }
+        }
 
-            // Get provided version
-            long providedVersion = 0L;
-            if (!string.IsNullOrEmpty(target.RowVersion))
-            {
-                long.TryParse(target.RowVersion, out providedVersion);
-            }
-            else if (target.Contains("versionnumber"))
-            {
-                providedVersion = target.GetAttributeValue<long>("versionnumber");
-            }
+        /// <summary>Whether a RowVersion is the stored record's version: one that is not a version number matches none.</summary>
+        internal static bool VersionMatches(Entity stored, string rowVersion)
+        {
+            long provided;
+            return long.TryParse(rowVersion, out provided) && provided == StoredVersion(stored);
+        }
 
-            if (storedVersion != providedVersion)
-            {
-                throw new FaultException<OrganizationServiceFault>(
-                    new OrganizationServiceFault(),
-                    "The version of the existing record doesn't match the RowVersion property provided.");
-            }
+        private static long StoredVersion(Entity stored)
+        {
+            return stored.Contains("versionnumber") ? stored.GetAttributeValue<long>("versionnumber") : 0L;
         }
 
         /// <summary>

@@ -57,13 +57,13 @@ namespace DataverseFakes.FakeMessageExecutors
             Entity teamTemplate = ctx.CreateQuery("teamtemplate").FirstOrDefault(p => p.Id == teamTemplateId);
             if (teamTemplate == null)
             {
-                throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "Team template with id=" + teamTemplateId + " does not exist");
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ObjectDoesNotExist, "Team template with id=" + teamTemplateId + " does not exist");
             }
 
             Entity user = ctx.CreateQuery("systemuser").FirstOrDefault(p => p.Id == systemuserId);
             if (user == null)
             {
-                throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "User with id=" + systemuserId + " does not exist");
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ObjectDoesNotExist, "User with id=" + systemuserId + " does not exist");
             }
 
 
@@ -79,13 +79,14 @@ namespace DataverseFakes.FakeMessageExecutors
                     ["teamtype"] = new OptionSetValue(AccessTeamType),
                     ["systemmanaged"] = true
                 };
-                team.Id = service.Create(team);
+                // The platform's own records, written without Create steps (removing them runs no Delete steps).
+                team.Id = ctx.CreateRecordWithoutPipeline(team);
             }
 
             // Adding a user who is already on the record's team is a no-op, as in Dataverse.
             if (!FindMemberships(ctx, team.Id, systemuserId).Any())
             {
-                service.Create(new Entity("teammembership")
+                ctx.CreateRecordWithoutPipeline(new Entity("teammembership")
                 {
                     ["systemuserid"] = systemuserId,
                     ["teamid"] = team.Id
@@ -100,7 +101,7 @@ namespace DataverseFakes.FakeMessageExecutors
                 p.GetAttributeValue<Guid>("principalid") == team.Id);
             if (!hasShare)
             {
-                service.Create(new Entity("principalobjectaccess")
+                ctx.CreateRecordWithoutPipeline(new Entity("principalobjectaccess")
                 {
                     ["objectid"] = target.Id,
                     ["objecttypecode"] = target.LogicalName,
@@ -113,11 +114,12 @@ namespace DataverseFakes.FakeMessageExecutors
 
             // The record is shared with the team, not the user: the user's access comes from membership,
             // so it stays separate from any direct share the user has.
-            ctx.AccessRightsRepository.GrantAccessTo(target, new PrincipalAccess
+            // Undone if the transaction rolls back (with UseTransactionSimulation), like the rows above.
+            ctx.ChangeAccessRights(target, team.ToEntityReference(), () => ctx.AccessRightsRepository.GrantAccessTo(target, new PrincipalAccess
             {
                 Principal = team.ToEntityReference(),
                 AccessMask = (AccessRights)accessRightsMask
-            });
+            }));
 
             var response = new AddUserToRecordTeamResponse
             {

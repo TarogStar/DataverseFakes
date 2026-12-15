@@ -6,28 +6,19 @@ using System;
 namespace DataverseFakes.FakeMessageExecutors
 {
     /// <summary>
-    /// Fake message executor that handles <see cref="RetrieveCurrentOrganizationRequest"/> messages.
-    /// Returns an <see cref="OrganizationDetail"/> whose endpoints are built from
-    /// <see cref="XrmFakedContext.OrganizationUrl"/>.
+    /// Executes <see cref="RetrieveCurrentOrganizationRequest"/>: an <see cref="OrganizationDetail"/> with endpoints
+    /// built from <see cref="XrmFakedContext.OrganizationUrl"/>,
+    /// and the organization id <see cref="WhoAmIRequest"/> reports.
     /// </summary>
     public class RetrieveCurrentOrganizationRequestExecutor : IFakeMessageExecutor
     {
-        /// <summary>
-        /// Determines whether this executor can handle the specified organization request.
-        /// </summary>
-        /// <param name="request">The organization request to evaluate.</param>
-        /// <returns><c>true</c> if the request is a <see cref="RetrieveCurrentOrganizationRequest"/>; otherwise, <c>false</c>.</returns>
+        /// <summary>Whether the request is a <see cref="RetrieveCurrentOrganizationRequest"/>.</summary>
         public bool CanExecute(OrganizationRequest request)
         {
             return request is RetrieveCurrentOrganizationRequest;
         }
 
-        /// <summary>
-        /// Executes the request and returns the details of the faked organization.
-        /// </summary>
-        /// <param name="request">The organization request to execute.</param>
-        /// <param name="ctx">The faked context supplying the organization url.</param>
-        /// <returns>A <see cref="RetrieveCurrentOrganizationResponse"/> with the web application, organization service and data service endpoints.</returns>
+        /// <summary>Returns the web application, organization service and data service endpoints of the faked organization.</summary>
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             var url = ctx.OrganizationUrl ?? string.Empty;
@@ -36,7 +27,8 @@ namespace DataverseFakes.FakeMessageExecutors
                 url += "/";
             }
 
-            var detail = new OrganizationDetail();
+            // The same organization WhoAmI reports (from the caller's seeded systemuser / business unit).
+            var detail = new OrganizationDetail { OrganizationId = WhoAmIRequestExecutor.GetCallerOrganizationId(ctx) };
             detail.Endpoints.Add(EndpointType.WebApplication, url);
             detail.Endpoints.Add(EndpointType.OrganizationService, url + "XRMServices/2011/Organization.svc");
             detail.Endpoints.Add(EndpointType.OrganizationDataService, url + "XRMServices/2011/OrganizationData.svc");
@@ -47,10 +39,7 @@ namespace DataverseFakes.FakeMessageExecutors
             };
         }
 
-        /// <summary>
-        /// Gets the type of organization request that this executor is responsible for handling.
-        /// </summary>
-        /// <returns>The <see cref="Type"/> of <see cref="RetrieveCurrentOrganizationRequest"/>.</returns>
+        /// <summary>Returns typeof(<see cref="RetrieveCurrentOrganizationRequest"/>).</summary>
         public Type GetResponsibleRequestType()
         {
             return typeof(RetrieveCurrentOrganizationRequest);

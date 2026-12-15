@@ -1,5 +1,4 @@
-﻿using DataverseFakes.Extensions;
-using Microsoft.Xrm.Sdk;
+﻿using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using System;
 
@@ -55,43 +54,35 @@ namespace DataverseFakes.FakeMessageExecutors
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             var upsertRequest = (UpsertRequest)request;
-            bool recordCreated;
-
             var service = ctx.GetOrganizationService();
 
-            var entityLogicalName = upsertRequest.Target.LogicalName;
-            var entityId = ctx.GetRecordUniqueId(upsertRequest.Target.ToEntityReferenceWithKeyAttributes(), validate: false);
-
-            // An ordinary read, as in Dataverse: with transactions simulated it sees committed records only
-            // and does not wait, so two concurrent upserts of the same new record both choose create, and the
-            // second then fails as a duplicate once the first commits.
-            if (ctx.SnapshotRow(entityLogicalName, entityId) != null)
+            // The Create or Update it makes has the Upsert context above its own, as in Dataverse.
+            return ctx.WithMessageLevel("Upsert", new ParameterCollection { { "Target", upsertRequest.Target } }, () =>
             {
-                recordCreated = false;
-                service.Update(upsertRequest.Target);
-            }
-            else
-            {
-                recordCreated = true;
+                // A copy: copying key values into the attributes must not change the caller's entity.
+                var target = XrmFakedContext.RequestCopy(upsertRequest.Target);
 
-                // Issue #566: Copy KeyAttributes to Attributes when creating a new record
-                // Per Microsoft docs: "If there's no alternate key data in Entity.Attributes collection,
-                // the alternate key data from Entity.KeyAttributes are copied into Entity.Attributes"
-                foreach (var keyAttr in upsertRequest.Target.KeyAttributes)
+                // With transactions simulated, two concurrent upserts of the same new record both choose create,
+                // and the second then fails as a duplicate once the first commits.
+                Guid entityId;
+                var recordCreated = !ExecutorHelpers.UpsertTargetExists(ctx, target, out entityId);
+                if (recordCreated)
                 {
-                    if (!upsertRequest.Target.Attributes.ContainsKey(keyAttr.Key))
-                    {
-                        upsertRequest.Target.Attributes[keyAttr.Key] = keyAttr.Value;
-                    }
+                    entityId = service.Create(target);
+                }
+                else
+                {
+                    // Update the record found, not whatever the key names by the time Update looks it up again:
+                    // with transactions simulated another transaction may have moved the key in between.
+                    target.Id = entityId;
+                    service.Update(target);
                 }
 
-                entityId = service.Create(upsertRequest.Target);
-            }
-
-            var result = new UpsertResponse();
-            result.Results.Add("RecordCreated", recordCreated);
-            result.Results.Add("Target", new EntityReference(entityLogicalName, entityId));
-            return result;
+                var result = new UpsertResponse();
+                result.Results.Add("RecordCreated", recordCreated);
+                result.Results.Add("Target", new EntityReference(target.LogicalName, entityId));
+                return result;
+            });
         }
 
         /// <summary>

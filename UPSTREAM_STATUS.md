@@ -367,7 +367,7 @@ Based on decompiled Microsoft.Xrm.Sdk.Messages (61 messages total).
 | Create, CreateMultiple | ✅ | - |
 | Retrieve, RetrieveMultiple | ✅ | - |
 | Update, UpdateMultiple | ✅ | - |
-| Delete, DeleteMultiple | ✅ | - |
+| Delete, DeleteMultiple | ✅ | DeleteMultiple: elastic tables only, as in Dataverse |
 | Upsert, UpsertMultiple | ✅ | - |
 | Associate, Disassociate | ✅ | - |
 | ExecuteMultiple, ExecuteTransaction | ✅ | - |

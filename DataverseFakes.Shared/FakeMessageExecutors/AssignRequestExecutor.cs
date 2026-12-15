@@ -1,8 +1,6 @@
 using Microsoft.Crm.Sdk.Messages;
 using Microsoft.Xrm.Sdk;
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
 using System.ServiceModel;
 
 namespace DataverseFakes.FakeMessageExecutors
@@ -52,45 +50,55 @@ namespace DataverseFakes.FakeMessageExecutors
 
             var service = ctx.GetOrganizationService();
 
-            KeyValuePair<string, object> owningX = new KeyValuePair<string, object>();
-            if (assignee.LogicalName == "systemuser")
-                owningX = new KeyValuePair<string, object>("owninguser", assignee);
-            else if (assignee.LogicalName == "team")
-                owningX = new KeyValuePair<string, object>("owningteam", assignee);
-
-            // Get the assignee's business unit to update owningbusinessunit
-            EntityReference owningBusinessUnit = null;
-            var assigneeEntity = ctx.SnapshotRow(assignee.LogicalName, assignee.Id);
-            if (assigneeEntity != null)
+            // As in Dataverse: the Assign steps run around the request; the Update it makes (none when the
+            // record already has this owner) has the Assign context as its steps' ParentContext.
+            var inputs = new ParameterCollection { { "Target", target }, { "Assignee", assignee } };
+            ctx.RunMessageOperation("Assign", target, inputs, () =>
             {
-                owningBusinessUnit = assigneeEntity.GetAttributeValue<EntityReference>("businessunitid");
+                // The owner the pre-steps left in the inputs is the one assigned (given by alternate key, the record it names).
+                var owner = inputs["Assignee"] as EntityReference ?? assignee;
+                if (owner.Id == Guid.Empty)
+                {
+                    owner = new EntityReference(owner.LogicalName, ExecutorHelpers.ResolveId(ctx, owner));
+                }
+                var currentOwner = ctx.SnapshotRow(target.LogicalName, target.Id)?.GetAttributeValue<EntityReference>("ownerid");
+                if (currentOwner != null && currentOwner.Id == owner.Id
+                    && string.Equals(currentOwner.LogicalName, owner.LogicalName, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Assigning to the current owner changes nothing: no Update, no cascade to the children.
+                    return;
+                }
+
+                service.Update(Assignment(ctx, target, owner));
+
+                // Cascade the new owner to child records for relationships configured to cascade Assign.
+                ctx.ApplyAssignCascade(target, owner);
+            });
+
+            return new AssignResponse();
+        }
+
+        // The Update an Assign makes: the owner, owninguser or owningteam, and the owner's business unit.
+        private static Entity Assignment(XrmFakedContext ctx, EntityReference target, EntityReference owner)
+        {
+            var assignment = new Entity(target.LogicalName) { Id = target.Id };
+            assignment["ownerid"] = owner;
+            if (owner.LogicalName == "systemuser")
+            {
+                assignment["owninguser"] = owner;
+            }
+            else if (owner.LogicalName == "team")
+            {
+                assignment["owningteam"] = owner;
             }
 
-            var assignment = new Entity
-            {
-                LogicalName = target.LogicalName,
-                Id = target.Id,
-                Attributes = new AttributeCollection
-                {
-                    { "ownerid", assignee },
-                    owningX
-                }
-            };
-
-            // Set owningbusinessunit if we found the assignee's business unit.
-            // Note: owningBusinessUnit may be null if the assignee entity doesn't have a businessunitid
-            // attribute set (e.g., the user or team entity wasn't fully initialized in the test data).
+            // Note: the business unit may be missing when the owner's row was not fully initialized in the test data.
+            var owningBusinessUnit = ctx.SnapshotRow(owner.LogicalName, owner.Id)?.GetAttributeValue<EntityReference>("businessunitid");
             if (owningBusinessUnit != null)
             {
                 assignment["owningbusinessunit"] = owningBusinessUnit;
             }
-
-            service.Update(assignment);
-
-            // Cascade the new owner to child records for relationships configured to cascade Assign.
-            ctx.ApplyAssignCascade(target, assignee);
-
-            return new AssignResponse();
+            return assignment;
         }
 
         /// <summary>

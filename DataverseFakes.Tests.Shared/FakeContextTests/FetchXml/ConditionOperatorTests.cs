@@ -2307,15 +2307,15 @@ namespace DataverseFakes.Tests.FakeContextTests.FetchXml
                                </entity>
                              </fetch>";
 
-            var ct1 = new Contact() { Id = Guid.NewGuid(), new_MultiSelectAttribute = new OptionSetValueCollection() { new OptionSetValue(1) } }; //Shouldn't be returned
-            var ct2 = new Contact() { Id = Guid.NewGuid(), new_MultiSelectAttribute = new OptionSetValueCollection() { new OptionSetValue(3) } }; //Should be returned
+            var ct1 = new Contact() { Id = Guid.NewGuid(), new_MultiSelectAttribute = new OptionSetValueCollection() { new OptionSetValue(1) } };
+            var ct2 = new Contact() { Id = Guid.NewGuid(), new_MultiSelectAttribute = new OptionSetValueCollection() { new OptionSetValue(3) } };
             ctx.Initialize(new[] { ct1, ct2 });
             var service = ctx.GetOrganizationService();
 
             var collection = service.RetrieveMultiple(new FetchExpression(fetchXml));
 
-            Assert.Single(collection.Entities);
-            Assert.Equal(ct2.Id, collection.Entities[0].Id);
+            // As verified against a live Dataverse org, not-contain-values on a multi-select column matches every row.
+            Assert.Equal(2, collection.Entities.Count);
         }
 #endif
 

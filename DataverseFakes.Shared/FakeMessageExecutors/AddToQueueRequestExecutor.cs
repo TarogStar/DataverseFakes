@@ -72,7 +72,10 @@ namespace DataverseFakes.FakeMessageExecutors
             createQueueItem["queueid"] = new EntityReference("queue", destinationQueueId);
             createQueueItem["objectid"] = target;
 
-            var guid = service.Create(createQueueItem);
+            // As in Dataverse, the queue item's Create steps run with the AddToQueue context as ParentContext.
+            var guid = Guid.Empty;
+            ctx.AsPartOfMessage("AddToQueue", "queueitem", Guid.Empty, request.Parameters,
+                () => guid = service.Create(createQueueItem));
 
             return new AddToQueueResponse()
             {

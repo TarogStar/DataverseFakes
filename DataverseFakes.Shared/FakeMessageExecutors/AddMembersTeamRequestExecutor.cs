@@ -40,31 +40,35 @@ namespace DataverseFakes.FakeMessageExecutors
 				FakeOrganizationServiceFault.Throw(ErrorCodes.InvalidArgument, "TeamId parameter is required");
 			}
 
-			var service = ctx.GetOrganizationService();
-
-			// Find the list
-			var team = ctx.CreateQuery("team").FirstOrDefault(e => e.Id == req.TeamId);
-
-			if (team == null)
+			// Constraint checks (as foreign keys on the membership row): with transactions simulated they wait for a
+			// team or user another transaction is creating or deleting, and see only committed records.
+			Action checkTeam = () =>
 			{
-				FakeOrganizationServiceFault.Throw(ErrorCodes.ObjectDoesNotExist, string.Format("Team with Id {0} wasn't found", req.TeamId.ToString()));
-			}
+				if (ctx.ConstraintRow("team", req.TeamId) == null)
+				{
+					FakeOrganizationServiceFault.Throw(ErrorCodes.ObjectDoesNotExist, string.Format("Team with Id {0} wasn't found", req.TeamId.ToString()));
+				}
+			};
+			checkTeam();
 
 			//ToDo:	FakeOrganizationServiceFault.Throw(ErrorCodes.CannotAddMembersToDefaultTeam, "Can't add members to the default business unit team.");
 
 			foreach (var memberId in req.MemberIds)
 			{
-				var user = ctx.CreateQuery("systemuser").FirstOrDefault(e => e.Id == memberId);
-				if (user == null)
-				{
-					FakeOrganizationServiceFault.Throw(ErrorCodes.ObjectDoesNotExist, string.Format("SystemUser with Id {0} wasn't found", memberId.ToString()));
-				}
-
-				// Create teammembership
+				var userId = memberId;
 				var teammembership = new Entity("teammembership");
-				teammembership["teamid"] = team.Id;
-				teammembership["systemuserid"] = memberId;
-				service.Create(teammembership);
+				teammembership["teamid"] = req.TeamId;
+				teammembership["systemuserid"] = userId;
+				// An intersect row: written without Create steps (AddMembersTeam runs no Associate steps either). The team
+				// and user are checked in the same step as the write.
+				ctx.CreateRecordWithoutPipeline(teammembership, () =>
+				{
+					checkTeam();
+					if (ctx.ConstraintRow("systemuser", userId) == null)
+					{
+						FakeOrganizationServiceFault.Throw(ErrorCodes.ObjectDoesNotExist, string.Format("SystemUser with Id {0} wasn't found", userId.ToString()));
+					}
+				});
 			}
 
 			return new AddMembersTeamResponse();

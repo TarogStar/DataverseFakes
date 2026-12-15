@@ -13,6 +13,22 @@ namespace DataverseFakes.Permissions
     {
         private readonly Dictionary<EntityReference, List<PrincipalAccess>> _accessRights;
 
+        // Guards _accessRights and its lists: callers on different threads (e.g. shares of one record for
+        // different principals, which the transaction simulation locks separately) may change them at once.
+        private readonly object _sync = new object();
+
+        // Shares another transaction is changing: readers outside it see the committed ones (transaction simulation).
+        private readonly UncommittedAccessShares _uncommitted = new UncommittedAccessShares();
+
+        // Counts every change to the shares, so a read can tell that none happened while it was deciding what to show.
+        private long _version;
+
+        /// <summary>Test hook: runs after a read has copied a record's shares and before it decides which of them are pending.</summary>
+        internal Action AfterSharesCopied { get; set; }
+
+        /// <summary>How many pending share changes are kept for readers outside their transactions.</summary>
+        internal int PendingChangeCount => _uncommitted.Count;
+
         /// <summary>
         /// Initializes a new <see cref="AccessRightsRepository"/> instance.
         /// </summary>
@@ -29,16 +45,66 @@ namespace DataverseFakes.Permissions
         internal Func<Guid, IEnumerable<Guid>> TeamIdsForUser { get; set; }
 
         /// <summary>
+        /// Notes that a transaction is about to change a principal's share of a record, so readers outside it
+        /// keep seeing <paramref name="committed"/> until it commits.
+        /// </summary>
+        internal void BeginUncommittedChange(EntityReference record, Guid principalId, object transaction,
+            List<PrincipalAccess> committed, Func<EntityReference, Guid, object, PendingChangeState> stateOf)
+        {
+            _uncommitted.Begin(record, principalId, transaction, committed, stateOf);
+        }
+
+        /// <summary>Forgets the note made by <see cref="BeginUncommittedChange"/> once the transaction has rolled back.</summary>
+        internal void EndUncommittedChange(EntityReference record, Guid principalId, object transaction)
+        {
+            _uncommitted.End(record, principalId, transaction);
+        }
+
+        /// <summary>
+        /// The shares of a record as the current caller sees them. The copy and the version it was taken at are
+        /// read together; if any share changed before the pending changes were decided (a transaction rolled back
+        /// and released its lock, say), the copy could show a change that never committed, so it is read again.
+        /// </summary>
+        private List<PrincipalAccess> ReadShares(EntityReference er)
+        {
+            while (true)
+            {
+                List<PrincipalAccess> shares;
+                long version;
+                lock (_sync)
+                {
+                    shares = GetAccessListForRecord(er).ToList();
+                    version = _version;
+                }
+
+                AfterSharesCopied?.Invoke();
+                var view = _uncommitted.View(er, shares);
+
+                lock (_sync)
+                {
+                    if (_version == version)
+                    {
+                        return view;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Grants the specified rights to the security principal (user or team) for the specified record
         /// </summary>
         /// <param name="er">The record to which the access rights will be assigned.</param>
         /// <param name="pa">The access mask and principal being granted rights.</param>
         public void GrantAccessTo(EntityReference er, PrincipalAccess pa)
         {
-            List<PrincipalAccess> accessList = GetAccessListForRecord(er);
-            PrincipalAccess paMatch = accessList.Where(p => p.Principal.Id == pa.Principal.Id).SingleOrDefault();
-            if (paMatch == null)
-                accessList.Add(pa);
+            lock (_sync)
+            {
+                List<PrincipalAccess> accessList = GetAccessListForRecord(er);
+                PrincipalAccess paMatch = accessList.Where(p => p.Principal.Id == pa.Principal.Id).SingleOrDefault();
+                if (paMatch == null)
+                    accessList.Add(pa);
+                _version++;
+            }
         }
 
         /// <summary>
@@ -48,15 +114,19 @@ namespace DataverseFakes.Permissions
         /// <param name="pa">The new access rights that should overwrite the current permissions.</param>
         public void ModifyAccessOn(EntityReference er, PrincipalAccess pa)
         {
-            List<PrincipalAccess> accessList = GetAccessListForRecord(er);
-            PrincipalAccess paMatch = accessList.Where(p => p.Principal.Id == pa.Principal.Id).SingleOrDefault();
-            if (paMatch != null)
+            lock (_sync)
             {
-                accessList[accessList.IndexOf(paMatch)] = pa;
-            }
-            else
-            {
-                accessList.Add(pa);
+                List<PrincipalAccess> accessList = GetAccessListForRecord(er);
+                PrincipalAccess paMatch = accessList.Where(p => p.Principal.Id == pa.Principal.Id).SingleOrDefault();
+                if (paMatch != null)
+                {
+                    accessList[accessList.IndexOf(paMatch)] = pa;
+                }
+                else
+                {
+                    accessList.Add(pa);
+                }
+                _version++;
             }
         }
 
@@ -68,14 +138,14 @@ namespace DataverseFakes.Permissions
         /// <returns>A response containing the access rights mask for the specified principal and record.</returns>
         public RetrievePrincipalAccessResponse RetrievePrincipalAccess(EntityReference er, EntityReference principal)
         {
-            List<PrincipalAccess> accessList = GetAccessListForRecord(er);
+            // The user's teams are read before taking the lock: that read goes through the context's data.
             var principalIds = new HashSet<Guid> { principal.Id };
             if (principal.LogicalName != "team" && TeamIdsForUser != null)
             {
                 principalIds.UnionWith(TeamIdsForUser(principal.Id));
             }
 
-            var matches = accessList.Where(pa => principalIds.Contains(pa.Principal.Id)).ToList();
+            var matches = ReadShares(er).Where(pa => principalIds.Contains(pa.Principal.Id)).ToList();
             RetrievePrincipalAccessResponse resp = new RetrievePrincipalAccessResponse();
 
             // Effective access is the union of the principal's own share and its teams' shares.
@@ -92,9 +162,8 @@ namespace DataverseFakes.Permissions
         /// <returns>A response containing the principals and their access masks.</returns>
         public RetrieveSharedPrincipalsAndAccessResponse RetrieveSharedPrincipalsAndAccess(EntityReference er)
         {
-            List<PrincipalAccess> accessList = GetAccessListForRecord(er);
             RetrieveSharedPrincipalsAndAccessResponse resp = new RetrieveSharedPrincipalsAndAccessResponse();
-            resp.Results["PrincipalAccesses"] = accessList.ToArray();
+            resp.Results["PrincipalAccesses"] = ReadShares(er).ToArray();
             return resp;
         }
 
@@ -105,13 +174,11 @@ namespace DataverseFakes.Permissions
         /// <param name="principal">The principal whose access should be removed.</param>
         public void RevokeAccessTo(EntityReference er, EntityReference principal)
         {
-            List<PrincipalAccess> accessList = GetAccessListForRecord(er);
-
-            for (int x = accessList.Count - 1; x >= 0; x--)
+            lock (_sync)
             {
-                PrincipalAccess pa = accessList[x];
-                if (pa.Principal.Id == principal.Id)
-                    accessList.RemoveAt(x);
+                List<PrincipalAccess> accessList = GetAccessListForRecord(er);
+                accessList.RemoveAll(pa => pa.Principal.Id == principal.Id);
+                _version++;
             }
         }
 
@@ -129,6 +196,7 @@ namespace DataverseFakes.Permissions
         /// </summary>
         /// <param name="er">The record that needs its access list.</param>
         /// <returns>The list of principal access entries for the specified record, creating one if it does not exist.</returns>
+        /// <remarks>Call only while holding <c>_sync</c>.</remarks>
         private List<PrincipalAccess> GetAccessListForRecord(EntityReference er)
         {
             List<PrincipalAccess> accessList = null;

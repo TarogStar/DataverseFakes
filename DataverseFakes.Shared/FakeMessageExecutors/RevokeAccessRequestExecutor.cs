@@ -37,7 +37,7 @@ namespace DataverseFakes.FakeMessageExecutors
         public OrganizationResponse Execute(OrganizationRequest request, XrmFakedContext ctx)
         {
             RevokeAccessRequest req = (RevokeAccessRequest)request;
-            ctx.AccessRightsRepository.RevokeAccessTo(req.Target, req.Revokee);
+            ctx.ChangeAccessRights(req.Target, req.Revokee, () => ctx.AccessRightsRepository.RevokeAccessTo(req.Target, req.Revokee));
             return new RevokeAccessResponse();
         }
 

@@ -4380,6 +4380,7 @@
 
         /// <summary>
         /// A validation error occurred. A decimal value provided is outside of the allowed values for this attribute.
+        /// 0x80044330, as verified live for a decimal, double or currency value outside its column's MinValue/MaxValue.
         /// </summary>
         DecimalValueOutOfRange = -2147204304,
 
@@ -7045,6 +7046,7 @@
 
         /// <summary>
         /// A validation error occurred. An integer provided is outside of the allowed values for this attribute.
+        /// 0x8004432F, as probed live for a whole number outside its column's MinValue/MaxValue.
         /// </summary>
         IntegerValueOutOfRange = -2147204305,
 
@@ -9257,6 +9259,29 @@
         /// ISV code aborted the operation.
         /// </summary>
         IsvAborted = -2147220891,
+
+        /// <summary>
+        /// 0x80048D08 (HTTP 409). A bulk request on an elastic table some records of which could not be written
+        /// (e.g. "CreateMultiple failed to Create all entities (409)." for an id that already exists), as probed live.
+        /// </summary>
+        IsvAbortedConflict = -2147185400,
+
+        /// <summary>
+        /// 0x80048D02 (HTTP 404). A bulk request on an elastic table naming a record that does not exist (e.g.
+        /// "DeleteMultiple failed to Delete all entities (404)."), as probed live.
+        /// </summary>
+        IsvAbortedNotFound = -2147185406,
+
+        /// <summary>
+        /// 0x80048D09 (HTTP 412). An UpdateMultiple on an elastic table naming one record twice: the first target is
+        /// written and the repeat fails ("UpdateMultiple failed to Update all entities (412)."), as probed live.
+        /// </summary>
+        IsvAbortedPreconditionFailed = -2147185399,
+
+        /// <summary>
+        /// ISV code reduced the open transaction count. Custom plug-ins should not catch exceptions from OrganizationService calls and continue processing.
+        /// </summary>
+        IsvCodeReducedOpenTransactionCount = -2146893812,
 
         /// <summary>
         /// To import ISV.Config, your user account must be associated with a security role that includes the ISV Extensions privilege.

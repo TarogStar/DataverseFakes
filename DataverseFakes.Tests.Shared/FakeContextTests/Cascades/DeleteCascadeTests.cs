@@ -249,5 +249,25 @@ namespace DataverseFakes.Tests.FakeContextTests.Cascades
             // Both eventually removed; importantly, the call returns (no stack overflow / hang).
             Assert.Empty(ctx.Data["account"]);
         }
+
+        [Fact]
+        public void A_polymorphic_lookup_to_another_table_with_the_parents_id_is_not_a_child()
+        {
+            var ctx = NewContext();
+            ctx.AddCascadeDeleteRelationship(
+                "account_contacts", "account", "contact", "parentcustomerid", CascadeType.Cascade);
+
+            // parentcustomerid is a customer lookup: this contact's parent is a contact that shares the account's id.
+            var sharedId = Guid.NewGuid();
+            var childId = Guid.NewGuid();
+            var child = new Entity("contact") { Id = childId };
+            child["parentcustomerid"] = new EntityReference("contact", sharedId);
+            ctx.Initialize(new List<Entity> { new Entity("account") { Id = sharedId }, new Entity("contact") { Id = sharedId }, child });
+
+            ctx.GetOrganizationService().Delete("account", sharedId);
+
+            Assert.True(ctx.Data["contact"].ContainsKey(childId));
+            Assert.Equal(sharedId, ctx.Data["contact"][childId].GetAttributeValue<EntityReference>("parentcustomerid").Id);
+        }
     }
 }

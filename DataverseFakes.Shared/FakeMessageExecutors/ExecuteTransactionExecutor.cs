@@ -70,16 +70,25 @@ namespace DataverseFakes.FakeMessageExecutors
 
             var service = ctx.GetOrganizationService();
 
-            foreach (var r in executeTransactionRequest.Requests)
+            // The requests' steps have the ExecuteTransaction context above their own, as in Dataverse.
+            var inputs = new ParameterCollection
             {
-                var result = service.Execute(r);
-
-                if (executeTransactionRequest.ReturnResponses.HasValue && executeTransactionRequest.ReturnResponses.Value)
+                { "Requests", executeTransactionRequest.Requests },
+                { "ReturnResponses", executeTransactionRequest.ReturnResponses },
+            };
+            return ctx.WithMessageLevel("ExecuteTransaction", inputs, () =>
+            {
+                foreach (var r in executeTransactionRequest.Requests)
                 {
-                    response.Responses.Add(result);
+                    var result = service.Execute(r);
+
+                    if (executeTransactionRequest.ReturnResponses.HasValue && executeTransactionRequest.ReturnResponses.Value)
+                    {
+                        response.Responses.Add(result);
+                    }
                 }
-            }
-            return response;
+                return response;
+            });
         }
 
         /// <summary>

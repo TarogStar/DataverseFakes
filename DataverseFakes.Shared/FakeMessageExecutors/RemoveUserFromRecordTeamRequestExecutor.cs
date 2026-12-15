@@ -54,16 +54,14 @@ namespace DataverseFakes.FakeMessageExecutors
             Entity teamTemplate = ctx.CreateQuery("teamtemplate").FirstOrDefault(p => p.Id == teamTemplateId);
             if (teamTemplate == null)
             {
-                throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "Team template with id=" + teamTemplateId + " does not exist");
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ObjectDoesNotExist, "Team template with id=" + teamTemplateId + " does not exist");
             }
 
             Entity user = ctx.CreateQuery("systemuser").FirstOrDefault(p => p.Id == systemuserId);
             if (user == null)
             {
-                throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), "User with id=" + systemuserId + " does not exist");
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ObjectDoesNotExist, "User with id=" + systemuserId + " does not exist");
             }
-
-            IOrganizationService service = ctx.GetOrganizationService();
 
             var response = new RemoveUserFromRecordTeamResponse
             {
@@ -83,7 +81,7 @@ namespace DataverseFakes.FakeMessageExecutors
             var memberships = AddUserToRecordTeamRequestExecutor.FindMemberships(ctx, team.Id, systemuserId);
             foreach (var tm in memberships)
             {
-                service.Delete(tm.LogicalName, tm.Id);
+                ctx.DeleteRecordWithoutPipeline(tm.LogicalName, tm.Id);
             }
 
             // When the last member leaves a system-managed access team, Dataverse deletes the team and its
@@ -99,11 +97,11 @@ namespace DataverseFakes.FakeMessageExecutors
                     .ToList();
                 foreach (var poa in teamShares)
                 {
-                    service.Delete(poa.LogicalName, poa.Id);
+                    ctx.DeleteRecordWithoutPipeline(poa.LogicalName, poa.Id);
                 }
 
-                ctx.AccessRightsRepository.RevokeAccessTo(target, team.ToEntityReference());
-                service.Delete(team.LogicalName, team.Id);
+                ctx.ChangeAccessRights(target, team.ToEntityReference(), () => ctx.AccessRightsRepository.RevokeAccessTo(target, team.ToEntityReference()));
+                ctx.DeleteRecordWithoutPipeline(team.LogicalName, team.Id);
             }
 
             return response;

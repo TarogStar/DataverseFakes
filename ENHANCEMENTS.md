@@ -38,7 +38,7 @@ All bulk operation message executors have been implemented:
    - UpdateMultipleRequestExecutor
    - Supports plugin registration for "UpdateMultiple" message
 
-3. **✅ DeleteMultiple** - Transactional bulk delete operation
+3. **✅ DeleteMultiple** - Bulk delete for elastic tables (a standard table fails with "DeleteMultiple has not yet been implemented", as in Dataverse)
    - DeleteMultipleRequest/Response classes
    - DeleteMultipleRequestExecutor
    - Note: Marked as preview, primarily for elastic tables

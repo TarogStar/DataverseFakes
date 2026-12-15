@@ -69,12 +69,14 @@ namespace DataverseFakes.FakeMessageExecutors
             var queueItem = service.RetrieveMultiple(query).Entities.FirstOrDefault();
             if (queueItem == null)
             {
-                throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault(), string.Format("queueitem With Id = {0} Does Not Exist", queueItemId));
+                throw FakeOrganizationServiceFault.Create(ErrorCodes.ObjectDoesNotExist, string.Format("queueitem With Id = {0} Does Not Exist", queueItemId));
             }
 
+            // The queue item's steps run with the PickFromQueue context as ParentContext (as RemoveFromQueue's do).
+            Action write;
             if (pickFromQueueRequest.RemoveQueueItem)
             {
-                service.Delete("queueitem", queueItemId);
+                write = () => service.Delete("queueitem", queueItemId);
             }
             else
             {
@@ -89,8 +91,9 @@ namespace DataverseFakes.FakeMessageExecutors
                     }
                 };
 
-                service.Update(pickUpdateEntity);
+                write = () => service.Update(pickUpdateEntity);
             }
+            ctx.AsPartOfMessage("PickFromQueue", "queueitem", Guid.Empty, request.Parameters, write);
 
             return new PickFromQueueResponse();
         }

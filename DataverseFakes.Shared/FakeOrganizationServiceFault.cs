@@ -17,7 +17,13 @@ namespace DataverseFakes
         /// <exception cref="FaultException{OrganizationServiceFault}">Always thrown with the specified error details.</exception>
         public static void Throw(ErrorCodes errorCode, string message)
         {
-            throw new FaultException<OrganizationServiceFault>(new OrganizationServiceFault() { ErrorCode = (int)errorCode, Message = message }, message);
+            throw Create(errorCode, message);
+        }
+
+        /// <summary>A fault, ready to throw, with the error code and message on both the detail and the exception.</summary>
+        public static FaultException<OrganizationServiceFault> Create(ErrorCodes errorCode, string message)
+        {
+            return new FaultException<OrganizationServiceFault>(new OrganizationServiceFault() { ErrorCode = (int)errorCode, Message = message }, message);
         }
     }
 }

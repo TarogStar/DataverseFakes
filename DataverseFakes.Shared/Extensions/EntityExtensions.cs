@@ -146,6 +146,25 @@ namespace DataverseFakes.Extensions
         /// <returns>A new entity containing only the projected attributes, with null attributes removed.</returns>
         public static Entity ProjectAttributes(this Entity e, QueryExpression qe, XrmFakedContext context, bool stripImageColumns = true)
         {
+            return WithRowVersion(ProjectColumns(e, qe, context, stripImageColumns), e);
+        }
+
+        /// <summary>
+        /// Sets a retrieved record's RowVersion to the stored version number, as Dataverse does whatever columns were
+        /// asked for. Unchanged when the record has none.
+        /// </summary>
+        internal static Entity WithRowVersion(Entity result, Entity stored)
+        {
+            object version;
+            if (stored.Attributes.TryGetValue("versionnumber", out version) && version != null)
+            {
+                result.RowVersion = Convert.ToString(version, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return result;
+        }
+
+        private static Entity ProjectColumns(Entity e, QueryExpression qe, XrmFakedContext context, bool stripImageColumns)
+        {
             if (qe.ColumnSet == null || qe.ColumnSet.AllColumns)
             {
                 return RemoveNullAttributes(e); //return all the original attributes
